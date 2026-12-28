@@ -31,9 +31,9 @@ El valor de 11.78 MB del informe corresponde al proceso del *benchmark*. Se midi
 
 - El RSS fluctúa hasta 1.2 MiB entre arranques idénticos mientras el *footprint* casi no cambia. Ilustra por qué el RSS solo no basta.
 - LTO reduce el **disco** de forma clara. En **memoria** no se observa una mejora concluyente.
-- Es una medición orientativa: no sustituye a Linux ARM64, no incluye a `actuatord` ni a Wazuh, y 25 s no es un periodo de reposo suficiente.
+- Es una medición orientativa: no sustituye a Linux ARM64, no incluye a `actuatord`, y 25 s no es un periodo de reposo suficiente.
 
-**Alcance de H1.** Los 30 MB se refieren a Daredevil. Si el nodo ejecuta también el agente o el gestor de Wazuh, su consumo debe informarse por separado. Omitirlo sería engañoso, porque Daredevil depende de esas alertas.
+**Alcance de H1.** Los 30 MB se refieren a `daredevil` y `daredevil-actuatord`, que operan sin Wazuh: leen directamente los registros HTTP y SSH, la integridad de archivos, los eventos de Docker y las rutas señuelo. Conviene medir H1 con esos colectores activos: la configuración de ejemplo solo activa el señuelo, y así el nodo no vigilaría los registros. La memoria de Coraza y Fail2ban en los brazos A1 y A2 se informa por separado, con la misma métrica y en el mismo nodo.
 
 ## 5.10 Factores que diferencian x86_64 y aarch64
 
@@ -96,6 +96,8 @@ A 15 min por arranque, 59 arranques toman 14.75 h por nodo; pueden dividirse ent
 | $C_n$ | Nodo mensual, 730 h | 6.13–15.18 USD | 0.0084 y 0.0208 USD/h |
 
 El precio de Azure se verificó; el de AWS proviene del informe del proyecto y falta confirmarlo.
+
+Retirar a Wazuh del diseño no cambia estas ecuaciones: $C_n$ es el nodo que ejecuta Daredevil y nunca incluyó al gestor. Coraza y Fail2ban solo se instalan en los brazos A1 y A2, por lo que tampoco forman parte de $C_n$.
 
 ### 5.11.2 Ecuaciones
 
