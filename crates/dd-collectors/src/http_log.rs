@@ -2,7 +2,7 @@ use crate::client_ip::{default_trusted_proxies, parse_ip_str, resolve_client_ip,
 use crate::tailer::tail_lines;
 use async_trait::async_trait;
 use dd_domain::ports::{Collector, PortResult};
-use dd_domain::{SecurityEvent, Severity, Surface};
+use dd_domain::{canonicalize_http_target, SecurityEvent, Severity, Surface};
 use ipnet::IpNet;
 use regex::Regex;
 use serde::Deserialize;
@@ -89,7 +89,8 @@ impl HttpLogCollector {
         let method = extract_str(&v, &["method"])
             .or_else(|| v.get("request").and_then(|r| extract_str(r, &["method"])));
         let path = extract_str(&v, &["uri", "path", "request_uri"])
-            .or_else(|| v.get("request").and_then(|r| extract_str(r, &["uri", "path"])));
+            .or_else(|| v.get("request").and_then(|r| extract_str(r, &["uri", "path"])))
+            .map(|p| canonicalize_http_target(&p));
         let status_code = v
             .get("status")
             .or_else(|| v.get("status_code"))
@@ -128,7 +129,7 @@ impl HttpLogCollector {
         let caps = CLF_RE.captures(line)?;
         let client_ip = caps.get(1).and_then(|m| parse_ip_str(m.as_str()));
         let method = caps.get(2).map(|m| m.as_str().to_string());
-        let path = caps.get(3).map(|m| m.as_str().to_string());
+        let path = caps.get(3).map(|m| canonicalize_http_target(m.as_str()));
         let status_code = caps.get(4).and_then(|m| m.as_str().parse::<u16>().ok());
         let user_agent = caps.get(5).map(|m| m.as_str().to_string());
 

@@ -1,12 +1,16 @@
 use crate::client_ip::{default_trusted_proxies, resolve_client_ip, ProxyHeaders};
 use async_trait::async_trait;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::routing::any;
 use axum::Router;
+use chrono::Utc;
 use dd_domain::ports::{Collector, PortResult};
-use dd_domain::{SecurityEvent, Severity, Surface};
+use dd_domain::{
+    canonicalize_http_path, canonicalize_http_target, SecurityEvent, Severity, Surface,
+    TarpitRegistry,
+};
 use ipnet::IpNet;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
@@ -15,6 +19,11 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{info, warn};
+
+/// Hard ceiling of 64 KiB per request body; combined with `default_max_tarpit_conns = 32`,
+/// concurrent request-body buffers are bounded to <= 2 MiB under load (preserving H1 < 30 MB).
+const MAX_HONEYPOT_BODY_BYTES: usize = 64 * 1024;
+const DYNAMIC_TARPIT_DEFAULT_DELAY_MS: u64 = 1500;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HoneypotConfig {
@@ -37,7 +46,7 @@ fn default_true() -> bool {
 }
 
 fn default_max_tarpit_conns() -> usize {
-    64
+    32
 }
 
 fn default_canary_paths() -> Vec<String> {
@@ -58,15 +67,25 @@ struct HoneypotState {
     trusted_proxies: Arc<[IpNet]>,
     tarpit_delay_ms: u64,
     tarpit_sem: Arc<Semaphore>,
+    tarpit_registry: TarpitRegistry,
 }
 
 pub struct HoneypotCollector {
     config: HoneypotConfig,
+    tarpit_registry: TarpitRegistry,
 }
 
 impl HoneypotCollector {
     pub fn new(config: HoneypotConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            tarpit_registry: TarpitRegistry::new(),
+        }
+    }
+
+    pub fn with_tarpit_registry(mut self, registry: TarpitRegistry) -> Self {
+        self.tarpit_registry = registry;
+        self
     }
 
     pub async fn bind_and_run_with_addr(
@@ -83,16 +102,23 @@ impl HoneypotCollector {
 
         let state = HoneypotState {
             tx,
-            canary_paths: self.config.canary_paths.clone(),
+            canary_paths: self
+                .config
+                .canary_paths
+                .iter()
+                .map(|p| canonicalize_http_path(p))
+                .collect(),
             trust_cloudflare_header: self.config.trust_cloudflare_header,
             trusted_proxies: self.config.trusted_proxies.clone().into(),
             tarpit_delay_ms: self.config.tarpit_delay_ms,
             tarpit_sem: Arc::new(Semaphore::new(self.config.max_concurrent_tarpits.max(1))),
+            tarpit_registry: self.tarpit_registry.clone(),
         };
 
         let app = Router::new()
             .route("/", any(handle_honeypot_request))
             .route("/{*rest}", any(handle_honeypot_request))
+            .layer(DefaultBodyLimit::max(MAX_HONEYPOT_BODY_BYTES))
             .with_state(state);
 
         let handle = tokio::spawn(async move {
@@ -136,7 +162,8 @@ async fn handle_honeypot_request(
     uri: Uri,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let path = uri.path().to_string();
+    let path = canonicalize_http_path(uri.path());
+    let canonical_uri = canonicalize_http_target(&uri.to_string());
     let client_ip = extract_client_ip(
         &headers,
         peer_addr,
@@ -169,14 +196,14 @@ async fn handle_honeypot_request(
     let summary = format!(
         "Honeypot {event_type}: {} {}{}",
         method,
-        uri,
+        canonical_uri,
         auth_excerpt
     );
 
     let mut ev = SecurityEvent::new(Surface::Http, "honeypot", severity, event_type, summary);
     ev.client_ip = Some(client_ip);
     ev.method = Some(method.to_string());
-    ev.path = Some(path);
+    ev.path = Some(canonical_uri);
     ev.status_code = Some(StatusCode::NOT_FOUND.as_u16());
     ev.user_agent = user_agent;
 
@@ -184,9 +211,16 @@ async fn handle_honeypot_request(
         warn!(error = %e, "honeypot event dropped due to backpressure or closed channel");
     }
 
-    if state.tarpit_delay_ms > 0 {
+    let dynamically_tarpitted = state.tarpit_registry.is_tarpitted(client_ip, Utc::now());
+    let effective_delay_ms = if dynamically_tarpitted {
+        state.tarpit_delay_ms.max(DYNAMIC_TARPIT_DEFAULT_DELAY_MS)
+    } else {
+        state.tarpit_delay_ms
+    };
+
+    if effective_delay_ms > 0 {
         if let Ok(_permit) = state.tarpit_sem.clone().try_acquire_owned() {
-            tokio::time::sleep(Duration::from_millis(state.tarpit_delay_ms)).await;
+            tokio::time::sleep(Duration::from_millis(effective_delay_ms)).await;
         }
     }
 

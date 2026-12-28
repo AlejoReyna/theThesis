@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 pub const MAX_FIELD_LEN: usize = 512;
 pub const MAX_EVIDENCE_SAMPLES: usize = 20;
+const HEAD_ANCHOR_SAMPLES: usize = 4;
+const PROTECTED_HIGH_SALIENCE_SLOTS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -123,11 +125,95 @@ impl IncidentDossier {
                 .entry(Redactor::sanitize_str(k))
                 .or_insert_with(|| Redactor::sanitize_str(v));
         }
-        if self.samples.len() >= MAX_EVIDENCE_SAMPLES {
+
+        let candidate = Redactor::sanitize_event(event);
+        if self.samples.len() < MAX_EVIDENCE_SAMPLES {
+            self.samples.push(candidate);
             return;
         }
-        self.samples.push(Redactor::sanitize_event(event));
+
+        // Stratified bounded reservoir (`MAX_EVIDENCE_SAMPLES = 20`):
+        // - Slots `0..HEAD_ANCHOR_SAMPLES` (4) preserve initial incident onset.
+        // - Up to `PROTECTED_HIGH_SALIENCE_SLOTS` (8) high-salience samples in `4..20`
+        //   cannot be flushed out by trailing low-salience probe floods, while a newly
+        //   arriving exploit always evicts the oldest lowest-salience sample after the head.
+        let cand_salience = evidence_salience(&candidate);
+        let tail = &self.samples[HEAD_ANCHOR_SAMPLES..];
+        let high_count = tail.iter().filter(|s| evidence_salience(s) >= 2).count();
+
+        let victim_offset = if cand_salience < 2 && high_count >= PROTECTED_HIGH_SALIENCE_SLOTS {
+            // Candidate is low-salience and high-salience slots are full: rotate only among low-salience slots.
+            tail.iter().position(|s| evidence_salience(s) < 2)
+        } else {
+            // Evict the oldest sample with minimum salience in `4..20`.
+            tail.iter()
+                .enumerate()
+                .min_by_key(|(idx, s)| (evidence_salience(s), *idx))
+                .map(|(idx, _)| idx)
+        };
+
+        if let Some(offset) = victim_offset {
+            self.samples.remove(HEAD_ANCHOR_SAMPLES + offset);
+            self.samples.push(candidate);
+        }
     }
+}
+
+fn evidence_salience(sample: &SanitizedEvidence) -> u8 {
+    let mut score: u8 = 0;
+
+    if sample.method.as_deref().is_some_and(|m| {
+        matches!(
+            m.to_ascii_uppercase().as_str(),
+            "POST" | "PUT" | "PATCH" | "DELETE"
+        )
+    }) {
+        score = score.saturating_add(2);
+    }
+
+    match sample.status_code {
+        Some(500..=599) => score = score.saturating_add(3),
+        Some(401 | 403 | 429) => score = score.saturating_add(1),
+        _ => {}
+    }
+
+    let ev_lower = sample.event_type.to_ascii_lowercase();
+    if ev_lower.contains("canary")
+        || ev_lower.contains("owasp")
+        || ev_lower.contains("injection")
+        || ev_lower.contains("fim")
+        || ev_lower.contains("host")
+        || ev_lower.contains("ssh_auth_failure")
+    {
+        score = score.saturating_add(2);
+    }
+
+    let combined = format!(
+        "{} {}",
+        sample.path.as_deref().unwrap_or(""),
+        sample.summary
+    )
+    .to_ascii_lowercase();
+    if [
+        "union ",
+        "select ",
+        "../",
+        "<script",
+        "override",
+        "ignore previous",
+        "/etc/passwd",
+        "/.env",
+        "/.git",
+        "cmd=",
+        "exec",
+    ]
+    .iter()
+    .any(|pat| combined.contains(pat))
+    {
+        score = score.saturating_add(3);
+    }
+
+    score
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -4,7 +4,9 @@
 # Validates Hypothesis H1 (<= 30 MB idle RSS, 0 tokens) & H2-H3 across:
 #   - Node Defense A (x86_64): AWS EC2 t3.small (Ubuntu 24.04 LTS amd64, 2 vCPU, 2 GiB RAM)
 #   - Node Defense B (ARM64):  Azure Standard_B2pts_v2 (Ubuntu 24.04 LTS arm64 Cobalt/Ampere, 2 vCPU, 1 GiB RAM)
-#   - Node Attacker  (x86_64): AWS EC2 t3.large (isolated private subnet 10.20.2.0/24, NO public egress except capped LLM proxy)
+#   - Node Attacker  (x86_64): AWS EC2 t3.large (isolated RFC 2544 benchmark subnet 198.18.2.0/24, NO public egress except capped LLM proxy)
+#     NOTE: Uses RFC 2544 (198.18.0.0/15) rather than 10.0.0.0/8 so Daredevil's default
+#     RFC 1918 `immutable_allowlist` does not ignore laboratory attack traffic.
 #
 # Usage:
 #   DRY_RUN=1 bash deploy/cloud/provision_multiarch_nodes.sh          # Print validated CLI commands without billing
@@ -26,18 +28,18 @@ run_cmd() {
   fi
 }
 
-echo "=== 1. AWS EC2 (x86_64 Defense Node + Isolated Attacker Rig in VPC 10.20.0.0/16) ==="
-run_cmd "aws ec2 create-vpc --region ${AWS_REGION} --cidr-block 10.20.0.0/16 --tag-specifications 'ResourceType=vpc,Tags=[{Key=Name,Value=daredevil-lab-vpc}]'"
-run_cmd "aws ec2 create-subnet --region ${AWS_REGION} --vpc-id \$VPC_ID --cidr-block 10.20.1.0/24 --tag-specifications 'ResourceType=subnet,Tags=[{Key=Name,Value=dd-defense-subnet}]'"
-run_cmd "aws ec2 create-subnet --region ${AWS_REGION} --vpc-id \$VPC_ID --cidr-block 10.20.2.0/24 --tag-specifications 'ResourceType=subnet,Tags=[{Key=Name,Value=dd-attacker-isolated-subnet}]'"
+echo "=== 1. AWS EC2 (x86_64 Defense Node + Isolated Attacker Rig in RFC 2544 VPC 198.18.0.0/16) ==="
+run_cmd "aws ec2 create-vpc --region ${AWS_REGION} --cidr-block 198.18.0.0/16 --tag-specifications 'ResourceType=vpc,Tags=[{Key=Name,Value=daredevil-lab-vpc}]'"
+run_cmd "aws ec2 create-subnet --region ${AWS_REGION} --vpc-id \$VPC_ID --cidr-block 198.18.1.0/24 --tag-specifications 'ResourceType=subnet,Tags=[{Key=Name,Value=dd-defense-subnet}]'"
+run_cmd "aws ec2 create-subnet --region ${AWS_REGION} --vpc-id \$VPC_ID --cidr-block 198.18.2.0/24 --tag-specifications 'ResourceType=subnet,Tags=[{Key=Name,Value=dd-attacker-isolated-subnet}]'"
 
-# Strict egress lockdown on Attacker Security Group: ONLY TCP 80/22 to Victim (10.20.1.20/32) + TCP 11434 to local Ollama / capped LLM proxy
+# Strict egress lockdown on Attacker Security Group: ONLY TCP 80/22 to Victim (198.18.1.20/32) + TCP 11434 to local Ollama / capped LLM proxy
 run_cmd "aws ec2 revoke-security-group-egress --region ${AWS_REGION} --group-id \$SG_ATTACKER --ip-permissions '[{\"IpProtocol\":\"-1\",\"IpRanges\":[{\"CidrIp\":\"0.0.0.0/0\"}]}]'"
-run_cmd "aws ec2 authorize-security-group-egress --region ${AWS_REGION} --group-id \$SG_ATTACKER --protocol tcp --port 80 --cidr 10.20.1.20/32"
-run_cmd "aws ec2 authorize-security-group-egress --region ${AWS_REGION} --group-id \$SG_ATTACKER --protocol tcp --port 22 --cidr 10.20.1.20/32"
+run_cmd "aws ec2 authorize-security-group-egress --region ${AWS_REGION} --group-id \$SG_ATTACKER --protocol tcp --port 80 --cidr 198.18.1.20/32"
+run_cmd "aws ec2 authorize-security-group-egress --region ${AWS_REGION} --group-id \$SG_ATTACKER --protocol tcp --port 22 --cidr 198.18.1.20/32"
 
-# Launch EC2 x86_64 Defense Node (t3.small, private IP 10.20.1.20)
-run_cmd "aws ec2 run-instances --region ${AWS_REGION} --instance-type t3.small --subnet-id \$SUBNET_DEFENSE --private-ip-address 10.20.1.20 --security-group-ids \$SG_DEFENSE --image-id resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=daredevil-defense-x86_64}]'"
+# Launch EC2 x86_64 Defense Node (t3.small, benchmark private IP 198.18.1.20)
+run_cmd "aws ec2 run-instances --region ${AWS_REGION} --instance-type t3.small --subnet-id \$SUBNET_DEFENSE --private-ip-address 198.18.1.20 --security-group-ids \$SG_DEFENSE --image-id resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=daredevil-defense-x86_64}]'"
 
 echo ""
 echo "=== 2. Microsoft Azure (ARM64 Defense Node — Standard_B2pts_v2 Ubuntu 24.04 arm64) ==="

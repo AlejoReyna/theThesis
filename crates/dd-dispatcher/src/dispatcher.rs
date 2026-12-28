@@ -30,6 +30,7 @@ pub struct AgentDispatcher {
     mcp_url: String,
     llm_runner: LlmApiRunner,
     semaphore: Arc<Semaphore>,
+    queue_wait_timeout: std::time::Duration,
     active_incidents: Mutex<HashSet<Uuid>>,
     budget_guard: BudgetGuard,
     circuit_breaker: CircuitBreaker,
@@ -52,11 +53,17 @@ impl AgentDispatcher {
             mcp_url: mcp_url.into(),
             llm_runner: LlmApiRunner::new()?,
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            queue_wait_timeout: std::time::Duration::from_millis(250),
             active_incidents: Mutex::new(HashSet::new()),
             budget_guard,
             circuit_breaker: CircuitBreaker::new(3, 120),
             fallback_lock: AsyncMutex::new(()),
         })
+    }
+
+    pub fn with_queue_wait_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.queue_wait_timeout = timeout;
+        self
     }
 
     pub async fn run_loop(self: Arc<Self>, mut rx: mpsc::Receiver<(Uuid, String)>) {
@@ -115,12 +122,42 @@ impl AgentDispatcher {
             .ok_or_else(|| format!("unknown agent manifest '{agent_id}'"))?
             .clone();
 
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|_| "dispatcher semaphore closed".to_string())?;
+        // Fast pre-checks BEFORE acquiring the concurrency semaphore so exhausted-budget (`B0`)
+        // or open-circuit incidents contain immediately instead of waiting behind hung LLM calls.
+        let now = Utc::now();
+        if let Err(reason) = self.circuit_breaker.allow_request(now) {
+            return self
+                .degrade_gracefully(incident_id, agent_id, &reason)
+                .await;
+        }
 
+        if let Err(reason) = self
+            .budget_guard
+            .check_can_spend(self.broker.store.as_ref(), manifest.max_cost_usd, now)
+            .await
+        {
+            return self
+                .degrade_gracefully(incident_id, agent_id, &reason)
+                .await;
+        }
+
+        // Bounded wait on LLM concurrency slots: if all agent workers remain saturated past
+        // `queue_wait_timeout` (e.g. 2 hung 45s requests), contain immediately rather than stalling 90s.
+        let _permit = match tokio::time::timeout(self.queue_wait_timeout, self.semaphore.acquire()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return Err("dispatcher semaphore closed".to_string()),
+            Err(_) => {
+                let reason = format!(
+                    "agent concurrency slots saturated after {} ms",
+                    self.queue_wait_timeout.as_millis()
+                );
+                return self
+                    .degrade_gracefully(incident_id, agent_id, &reason)
+                    .await;
+            }
+        };
+
+        // Re-check circuit and budget once the permit is held in case a sibling task tripped them.
         let now = Utc::now();
         if let Err(reason) = self.circuit_breaker.allow_request(now) {
             return self
@@ -336,8 +373,13 @@ impl AgentDispatcher {
         ) {
             return skip(&format!("el incidente está en estado {}", incident.state));
         }
+        let now = Utc::now();
         match store.list_active_mitigations(1000).await {
-            Ok(active) if active.iter().any(|m| m.target == ip.to_string()) => {
+            Ok(active)
+                if active
+                    .iter()
+                    .any(|m| m.target == ip.to_string() && m.expires_at > now) =>
+            {
                 return skip(&format!("{ip} ya tiene una mitigación activa"));
             }
             Ok(_) => {}

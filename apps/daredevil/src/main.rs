@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
@@ -234,6 +236,7 @@ async fn cmd_run(config_path: &Path) -> Result<()> {
     let (tx, rx) = mpsc::channel(1024);
     let mut correlator =
         CorrelatorActor::new(store.clone(), notifier.clone(), policy.clone(), bundle.rules.clone());
+    let tarpit_registry = TarpitRegistry::new();
 
     let mut background_handles = Vec::new();
 
@@ -247,7 +250,7 @@ async fn cmd_run(config_path: &Path) -> Result<()> {
             .map_err(anyhow::Error::msg)
             .context("load agent manifests")?;
         let tokens = Arc::new(TokenStore::new());
-        let actuators = build_actuators(&bundle);
+        let actuators = build_actuators(&bundle, tarpit_registry.clone());
         let default_edge = if actuators.contains_key(&bundle.config.actuators.default_edge) {
             bundle.config.actuators.default_edge.clone()
         } else {
@@ -355,7 +358,7 @@ async fn cmd_run(config_path: &Path) -> Result<()> {
 
     if let Some(hp) = bundle.config.collectors.honeypot {
         if hp.enabled {
-            let collector = HoneypotCollector::new(hp.config);
+            let collector = HoneypotCollector::new(hp.config).with_tarpit_registry(tarpit_registry);
             let tx_c = tx.clone();
             background_handles.push(tokio::spawn(async move {
                 if let Err(e) = collector.run(tx_c).await {
@@ -447,12 +450,15 @@ async fn cmd_run(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn build_actuators(bundle: &LoadedBundle) -> HashMap<String, Arc<dyn Actuator>> {
+fn build_actuators(
+    bundle: &LoadedBundle,
+    tarpit_registry: TarpitRegistry,
+) -> HashMap<String, Arc<dyn Actuator>> {
     let mut map: HashMap<String, Arc<dyn Actuator>> = HashMap::new();
     map.insert("mock".to_string(), Arc::new(MockActuator::new()));
     map.insert(
         "tarpit".to_string(),
-        Arc::new(TarpitActuator::new(TarpitRegistry::new())),
+        Arc::new(TarpitActuator::new(tarpit_registry)),
     );
 
     if let Some(cf) = &bundle.config.actuators.cloudflare {

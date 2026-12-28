@@ -1,7 +1,7 @@
 use crate::config::{CompiledRule, MatchRule};
 use chrono::{DateTime, Duration, Utc};
 use dd_domain::ports::{AuditEntry, NotificationMessage, Notifier, StateStore};
-use dd_domain::{Incident, PolicyEngine, SecurityEvent, Surface};
+use dd_domain::{canonicalize_http_target, Incident, PolicyEngine, SecurityEvent, Surface};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -130,8 +130,14 @@ impl CorrelatorActor {
                 if ip.is_none() {
                     return false;
                 }
+                let canonical_path = event
+                    .path
+                    .as_deref()
+                    .map(canonicalize_http_target)
+                    .unwrap_or_default();
                 let haystack = format!(
-                    "{} {} {}",
+                    "{} {} {} {}",
+                    canonical_path,
                     event.path.as_deref().unwrap_or(""),
                     event.user_agent.as_deref().unwrap_or(""),
                     event.raw_summary

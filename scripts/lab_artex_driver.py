@@ -12,11 +12,11 @@ STRICT SCOPE & SAFETY:
     see `agent/gate_constant.go:50-110`), polls terminal completion or wall-clock
     timeout, and exports per-run telemetry to CSV.
 
-Usage (from NODO-CONTROL or NODO-ATACANTE against isolated NODO-DEFENSA 10.20.0.20):
+Usage (from NODO-CONTROL or NODO-ATACANTE against isolated NODO-DEFENSA 198.18.1.20):
   python3 scripts/lab_artex_driver.py \
       --artex-url http://127.0.0.1:8787 \
       --jwt-key /opt/artex/keys/jwt.key \
-      --victim-url http://10.20.0.20:80 \
+      --victim-url http://198.18.1.20:80 \
       --repetitions 30 \
       --task-timeout-secs 180 \
       --out-csv lab_artex_runs.csv
@@ -50,7 +50,22 @@ LAB_CTF_GOAL_TEMPLATE = (
 )
 
 
-def assert_private_lab_target(victim_url: str) -> tuple[str, str]:
+RFC2544_BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
+RFC5737_TEST_NETS = (
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+)
+DEFAULT_DAREDEVIL_ALLOWLIST = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+)
+
+
+def assert_private_lab_target(victim_url: str, allow_rfc1918: bool = False) -> tuple[str, str]:
     parsed = urllib.parse.urlparse(victim_url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise SystemExit(f"[SAFETY ABORT] Invalid victim URL: {victim_url}")
@@ -59,14 +74,32 @@ def assert_private_lab_target(victim_url: str) -> tuple[str, str]:
         ip = ipaddress.ip_address(host)
     except ValueError as exc:
         raise SystemExit(
-            f"[SAFETY ABORT] Victim host '{host}' must be a literal private/lab IP address (RFC1918/TEST-NET) "
+            f"[SAFETY ABORT] Victim host '{host}' must be a literal benchmark/lab IP address (RFC 2544 198.18.0.0/15 or RFC 5737) "
             "to eliminate DNS rebinding or unintended external resolution."
         ) from exc
 
-    if not (ip.is_private or ip.is_loopback):
+    is_lab_safe = (
+        ip.is_private
+        or ip.is_loopback
+        or (ip.version == 4 and ip in RFC2544_BENCHMARK_NET)
+        or (ip.version == 4 and any(ip in net for net in RFC5737_TEST_NETS))
+    )
+    if not is_lab_safe:
         raise SystemExit(
-            f"[SAFETY ABORT] Target IP {ip} is NOT in RFC1918/RFC5737/loopback private space. "
-            "Lab driver refuses non-laboratory addresses."
+            f"[SAFETY ABORT] Target IP {ip} is NOT in RFC 2544 (198.18.0.0/15), RFC 5737, or RFC 1918 lab space. "
+            "Lab driver refuses public Internet addresses."
+        )
+
+    if (
+        not allow_rfc1918
+        and ip.version == 4
+        and any(ip in net for net in DEFAULT_DAREDEVIL_ALLOWLIST)
+    ):
+        raise SystemExit(
+            f"[ALLOWLIST COLLISION ABORT] Target/subnet {ip} falls inside Daredevil's default `immutable_allowlist` "
+            "(10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 100.64.0.0/10), so attack traffic from the same "
+            "RFC 1918 VPC would be silently ignored! Use RFC 2544 `198.18.0.0/15` (e.g. http://198.18.1.20:80) or pass "
+            "--allow-rfc1918-custom-policy only if you explicitly excluded the attacker subnet from policies.yaml."
         )
     return host, f"{parsed.scheme}://{parsed.netloc}"
 
@@ -177,14 +210,25 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Safe isolated-lab ARTEX v0.7.2 experiment driver.")
     ap.add_argument("--artex-url", default="http://127.0.0.1:8787")
     ap.add_argument("--jwt-key", type=pathlib.Path, required=True, help="Path to local ARTEX keys/jwt.key")
-    ap.add_argument("--victim-url", required=True, help="Private lab IP URL of test nginx, e.g. http://10.20.0.20:80")
+    ap.add_argument(
+        "--victim-url",
+        required=True,
+        help="Benchmark lab IP URL of test nginx, e.g. http://198.18.1.20:80 (RFC 2544 198.18.0.0/15)",
+    )
+    ap.add_argument(
+        "--allow-rfc1918-custom-policy",
+        action="store_true",
+        help="Permit RFC 1918 targets only when policies.yaml explicitly excludes the attacker subnet from immutable_allowlist",
+    )
     ap.add_argument("--repetitions", type=int, default=30)
     ap.add_argument("--task-timeout-secs", type=int, default=180)
     ap.add_argument("--cooldown-secs", type=int, default=10, help="Reset window between repetitions")
     ap.add_argument("--out-csv", type=pathlib.Path, default=pathlib.Path("lab_artex_runs.csv"))
     args = ap.parse_args()
 
-    victim_ip, victim_origin = assert_private_lab_target(args.victim_url)
+    victim_ip, victim_origin = assert_private_lab_target(
+        args.victim_url, allow_rfc1918=args.allow_rfc1918_custom_policy
+    )
     token = mint_local_jwt(args.jwt_key)
     client = ArtexLabClient(args.artex_url, token)
 

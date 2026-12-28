@@ -53,7 +53,23 @@ impl NftablesActuator {
         ]
     }
 
+    /// Builds idempotent `nft destroy element` arguments (`nftables >= 1.0.7`).
+    /// Unlike `delete element`, `destroy element` succeeds when the kernel set timeout
+    /// has already evicted the IP prior to reconciler cleanup.
     pub fn build_delete_args(&self, ip: IpAddr) -> Vec<String> {
+        let set_name = set_for_ip(ip);
+        let elem = format!("{{ {ip} }}");
+        vec![
+            "destroy".into(),
+            "element".into(),
+            "inet".into(),
+            self.config.table_name.clone(),
+            set_name.into(),
+            elem,
+        ]
+    }
+
+    fn build_legacy_delete_args(&self, ip: IpAddr) -> Vec<String> {
         let set_name = set_for_ip(ip);
         let elem = format!("{{ {ip} }}");
         vec![
@@ -65,6 +81,16 @@ impl NftablesActuator {
             elem,
         ]
     }
+}
+
+fn is_element_already_absent(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such file or directory") || lower.contains("element does not exist")
+}
+
+fn is_destroy_unsupported(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("syntax error") && lower.contains("destroy")
 }
 
 fn set_for_ip(ip: IpAddr) -> &'static str {
@@ -135,13 +161,35 @@ impl Actuator for NftablesActuator {
             .args(&args)
             .output()
             .await
-            .map_err(|e| format!("failed to run nft delete: {e}"))?;
+            .map_err(|e| format!("failed to run nft destroy: {e}"))?;
 
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("nft delete failed: {err}"));
+        if output.status.success() {
+            return Ok(());
         }
-        Ok(())
+
+        let err = String::from_utf8_lossy(&output.stderr);
+        if is_element_already_absent(&err) {
+            return Ok(());
+        }
+
+        if is_destroy_unsupported(&err) {
+            let legacy_args = self.build_legacy_delete_args(ip);
+            let legacy_out = Command::new("nft")
+                .args(&legacy_args)
+                .output()
+                .await
+                .map_err(|e| format!("failed to run nft delete fallback: {e}"))?;
+            if legacy_out.status.success() {
+                return Ok(());
+            }
+            let legacy_err = String::from_utf8_lossy(&legacy_out.stderr);
+            if is_element_already_absent(&legacy_err) {
+                return Ok(());
+            }
+            return Err(format!("nft delete failed: {legacy_err}"));
+        }
+
+        Err(format!("nft destroy failed: {err}"))
     }
 }
 
@@ -180,7 +228,7 @@ mod tests {
         assert_eq!(
             act.build_delete_args(v4),
             vec![
-                "delete",
+                "destroy",
                 "element",
                 "inet",
                 "sentinel_defense",
@@ -188,6 +236,12 @@ mod tests {
                 "{ 203.0.113.10 }"
             ]
         );
+        assert!(is_element_already_absent(
+            "Error: Could not process rule: No such file or directory"
+        ));
+        assert!(is_destroy_unsupported(
+            "Error: syntax error, unexpected destroy"
+        ));
 
         let ext = act
             .execute(&ActionCommand::TempBanIp {
