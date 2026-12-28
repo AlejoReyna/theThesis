@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use dd_domain::ports::{Actuator, PortResult};
+use dd_domain::ports::{Actuator, ActuatorOutcome, PortResult};
 use dd_domain::ActionCommand;
 pub use dd_domain::TarpitRegistry;
 use std::net::IpAddr;
@@ -20,11 +20,11 @@ impl Actuator for TarpitActuator {
         "tarpit"
     }
 
-    async fn execute(&self, command: &ActionCommand) -> PortResult<Option<String>> {
+    async fn execute(&self, command: &ActionCommand) -> PortResult<ActuatorOutcome> {
         match command {
             ActionCommand::EnableTarpit { ip, ttl_secs, .. } => {
                 self.registry.add(*ip, *ttl_secs)?;
-                Ok(Some(format!("tarpit:{ip}")))
+                Ok(ActuatorOutcome::applied(Some(format!("tarpit:{ip}"))))
             }
             other => Err(format!(
                 "tarpit actuator does not support action {}",

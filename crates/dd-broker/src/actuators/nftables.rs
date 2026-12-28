@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use dd_domain::ports::{Actuator, PortResult};
+use dd_domain::ports::{Actuator, ActuatorOutcome, PortResult};
 use dd_domain::ActionCommand;
 use serde::Deserialize;
 use std::net::IpAddr;
@@ -118,7 +118,7 @@ impl Actuator for NftablesActuator {
         "nftables"
     }
 
-    async fn execute(&self, command: &ActionCommand) -> PortResult<Option<String>> {
+    async fn execute(&self, command: &ActionCommand) -> PortResult<ActuatorOutcome> {
         let (ip, ttl_secs) = match command {
             ActionCommand::TempBanIp { ip, ttl_secs, .. } => (*ip, *ttl_secs),
             other => {
@@ -131,7 +131,7 @@ impl Actuator for NftablesActuator {
 
         let args = self.build_add_args(ip, ttl_secs);
         if self.config.dry_run {
-            return Ok(Some(format!("nft-dry:{ip}")));
+            return Ok(ActuatorOutcome::simulated(Some(format!("nft-dry:{ip}"))));
         }
 
         let output = Command::new("nft")
@@ -145,7 +145,7 @@ impl Actuator for NftablesActuator {
             return Err(format!("nft add failed: {err}"));
         }
 
-        Ok(Some(format!("nft:{ip}")))
+        Ok(ActuatorOutcome::applied(Some(format!("nft:{ip}"))))
     }
 
     async fn revert(&self, target: &str, _external_ref: Option<&str>) -> PortResult<()> {
@@ -243,16 +243,22 @@ mod tests {
             "Error: syntax error, unexpected destroy"
         ));
 
-        let ext = act
+        let outcome = act
             .execute(&ActionCommand::TempBanIp {
                 ip: v4,
                 ttl_secs: 600,
                 reason: "ssh brute force".into(),
             })
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(ext, "nft-dry:203.0.113.10");
-        act.revert("203.0.113.10", Some(&ext)).await.unwrap();
+        assert_eq!(
+            outcome,
+            ActuatorOutcome::Simulated {
+                external_ref: Some("nft-dry:203.0.113.10".into()),
+            }
+        );
+        act.revert("203.0.113.10", outcome.external_ref())
+            .await
+            .unwrap();
     }
 }

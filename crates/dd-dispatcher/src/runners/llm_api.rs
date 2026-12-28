@@ -538,6 +538,7 @@ async fn execute_broker_tool(
                         .executed_mitigations
                         .push((*mitigation_id, actuator.clone()));
                 }
+                ToolCallOutcome::Simulated { .. } => {}
                 ToolCallOutcome::AwaitingApproval { .. } => {
                     result.awaiting_approval = true;
                 }
