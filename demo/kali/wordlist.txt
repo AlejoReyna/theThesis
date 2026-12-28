@@ -1,0 +1,17 @@
+api/health
+admin
+login
+dashboard
+backup.sql
+config.php
+secret.yaml
+server-status
+phpinfo.php
+v1/users
+v1/tokens
+internal/metrics
+.env
+.git/config
+wp-login.php
+api/admin/debug
+actuator/env

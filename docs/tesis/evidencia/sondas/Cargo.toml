@@ -1,0 +1,23 @@
+# Sondas de verificación citadas en docs/tesis. Paquete independiente del workspace principal.
+[package]
+name = "sondas-tesis"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+dd-domain = { path = "../../../../crates/dd-domain" }
+dd-broker = { path = "../../../../crates/dd-broker" }
+dd-collectors = { path = "../../../../crates/dd-collectors" }
+dd-dispatcher = { path = "../../../../crates/dd-dispatcher" }
+dd-storage = { path = "../../../../crates/dd-storage" }
+daredevil = { path = "../../../../apps/daredevil" }
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+chrono = "0.4"
+serde_json = "1"
+serde_yaml = "0.9"
+uuid = { version = "1", features = ["v4"] }
+regex = "1"

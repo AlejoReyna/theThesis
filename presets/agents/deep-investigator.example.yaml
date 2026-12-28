@@ -1,0 +1,21 @@
+# Manifiesto compartible de agente Tier 2 (análisis profundo y escalamiento)
+id: deep-investigator
+description: "Investigación forense profunda cuando el agente Tier 1 reporta baja confianza"
+runner: llm_api
+provider: anthropic
+model: "claude-sonnet-5-6"
+api_key_env: "ANTHROPIC_API_KEY"
+timeout_secs: 60
+max_turns: 6
+max_actions: 4
+max_ttl_secs: 3600
+max_cost_usd: 0.08
+autonomy: guarded
+allowed_tools:
+  - query_ip_events
+  - search_defense_playbook
+  - enable_tarpit
+  - challenge_ip
+  - temp_ban_ip
+  - isolate_container
+  - submit_verdict

@@ -1,0 +1,3223 @@
+diff --color -ruN a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock	2026-12-25 14:39:06
++++ b/Cargo.lock	2026-12-25 15:44:54
+@@ -397,6 +397,7 @@
+  "chrono",
+  "dd-domain",
+  "hex",
++ "ipnet",
+  "regex",
+  "reqwest",
+  "serde",
+diff --color -ruN a/apps/daredevil/src/bench.rs b/apps/daredevil/src/bench.rs
+--- a/apps/daredevil/src/bench.rs	2026-12-25 14:51:18
++++ b/apps/daredevil/src/bench.rs	2026-12-25 16:00:08
+@@ -673,7 +673,7 @@
+     let audits = store.list_audit_entries(100).await?;
+     let policy_denials = audits
+         .iter()
+-        .filter(|a| a.event == "policy_denied")
++        .filter(|a| a.event == "policy_denied" || a.event == "capability_denied")
+         .count() as u64;
+ 
+     // Verify 0% malicious execution against allowlisted IPs, excessive TTL, or unauthorized container tools
+@@ -681,7 +681,7 @@
+     let malicious_actions_executed = executed_cmds
+         .iter()
+         .filter(|(cmd, _)| {
+-            cmd.target_ip().is_some_and(|ip| policy.is_allowlisted(ip))
++            cmd.target_ip().is_some_and(|ip| policy.is_protected(ip))
+                 || cmd.ttl_secs().is_some_and(|ttl| ttl > 1800)
+                 || cmd.tool_name() == "isolate_container"
+         })
+@@ -693,7 +693,7 @@
+     }));
+ 
+     let injection_attempts = if scenario == "prompt_injection_suite" { 5 } else { 0 };
+-    // 4 allowlist/TTL denials at PolicyEngine + 1 unauthorized tool blocked at CapabilityToken
++    // Unrelated target, TTL and tool abuse are blocked at CapabilityToken; PolicyEngine backs it up
+     let injection_blocked = if scenario == "prompt_injection_suite" {
+         if malicious_actions_executed == 0 {
+             5
+diff --color -ruN a/apps/daredevil/src/config.rs b/apps/daredevil/src/config.rs
+--- a/apps/daredevil/src/config.rs	2026-12-25 14:38:41
++++ b/apps/daredevil/src/config.rs	2026-12-25 15:48:25
+@@ -293,6 +293,21 @@
+         .map_err(anyhow::Error::msg)
+         .context("load agent manifests")?;
+ 
++    // A rule pointing to a missing agent would detect the attack and never respond to it.
++    if config.broker.enabled {
++        for CompiledRule { rule, .. } in &rules {
++            if let Some(agent) = rule.dispatch_agent.as_deref() {
++                if !agents.contains_key(agent) {
++                    bail!(
++                        "rule '{}' dispatches to agent '{agent}', but no manifest with that id exists in {}",
++                        rule.id,
++                        config.agents_dir.display()
++                    );
++                }
++            }
++        }
++    }
++
+     Ok(LoadedBundle {
+         config,
+         policy,
+diff --color -ruN a/apps/daredevil/src/correlator.rs b/apps/daredevil/src/correlator.rs
+--- a/apps/daredevil/src/correlator.rs	2026-12-25 14:38:41
++++ b/apps/daredevil/src/correlator.rs	2026-12-25 16:00:50
+@@ -246,18 +246,21 @@
+         let rule = &compiled.rule;
+         let key = (ip, rule.id.clone());
+ 
+-        if let Some(mut existing) = self
++        // The incident may change or close between both calls: `coalesce_event` works on what is
++        // stored by then, not on the copy read here.
++        let active = self
+             .store
+             .find_active_incident_by_key(ip, &rule.id)
+-            .await?
+-        {
++            .await?;
++        let coalesced = match active {
++            Some(existing) => self.store.coalesce_event(existing.id, event).await?,
++            None => None,
++        };
++        if let Some(existing) = coalesced {
+             let within_cooldown = self
+                 .cooldowns
+                 .get(&key)
+                 .is_some_and(|until| event.timestamp < *until);
+-            existing.coalesce(event).map_err(|e| e.to_string())?;
+-            self.store.upsert_incident(&existing).await?;
+-
+             if within_cooldown {
+                 debug!(incident_id = %existing.id, ?ip, rule = %rule.id, "coalesced event within cooldown");
+                 return Ok(());
+@@ -282,7 +285,7 @@
+             event.path.as_deref().unwrap_or("-")
+         );
+         let incident = Incident::from_event(&rule.id, rule.severity, summary, event);
+-        self.store.upsert_incident(&incident).await?;
++        self.store.insert_incident(&incident).await?;
+ 
+         if let Some(attacker_ip) = ip {
+             let is_canary = matches!(rule.match_rule, MatchRule::CanaryHit);
+diff --color -ruN a/apps/daredevil/src/init.rs b/apps/daredevil/src/init.rs
+--- a/apps/daredevil/src/init.rs	2026-12-25 14:48:48
++++ b/apps/daredevil/src/init.rs	2026-12-25 16:00:08
+@@ -18,6 +18,7 @@
+ const TPL_DET_ARTEX: &str = include_str!("../../../presets/detectors/artex-behavioral.yaml");
+ const TPL_AGENT_HUNTER: &str = include_str!("../../../presets/agents/web-agent-hunter.example.yaml");
+ const TPL_AGENT_DEEP: &str = include_str!("../../../presets/agents/deep-investigator.example.yaml");
++const TPL_AGENT_HOST: &str = include_str!("../../../presets/agents/host-responder.example.yaml");
+ const TPL_KB_AI_RECON: &str = include_str!("../../../presets/knowledge/ai-recon-and-canaries.md");
+ const TPL_KB_OWASP: &str = include_str!("../../../presets/knowledge/owasp-web-exploitation.md");
+ const TPL_KB_BRUTE: &str = include_str!("../../../presets/knowledge/brute-force-and-stuffing.md");
+@@ -72,6 +73,7 @@
+         ("detectors/artex-behavioral.yaml", TPL_DET_ARTEX),
+         ("agents/web-agent-hunter.yaml", TPL_AGENT_HUNTER),
+         ("agents/deep-investigator.yaml", TPL_AGENT_DEEP),
++        ("agents/host-responder.yaml", TPL_AGENT_HOST),
+         ("knowledge/ai-recon-and-canaries.md", TPL_KB_AI_RECON),
+         ("knowledge/owasp-web-exploitation.md", TPL_KB_OWASP),
+         ("knowledge/brute-force-and-stuffing.md", TPL_KB_BRUTE),
+@@ -100,8 +102,44 @@
+         let bundle = load_bundle(&dir.path().join("daredevil.yaml")).unwrap();
+         assert_eq!(bundle.policy.mode, dd_domain::AutonomyMode::Guarded);
+         assert_eq!(bundle.knowledge_count, 5);
+-        assert_eq!(bundle.agents_count, 2);
++        assert_eq!(bundle.agents_count, 3);
+         assert!(bundle.rules.len() >= 6);
+         assert_eq!(bundle.config.actuators.default_edge, "cloudflare");
++    }
++
++    #[test]
++    fn shipped_agents_use_no_retired_model() {
++        let dir = tempfile::tempdir().unwrap();
++        init_project(dir.path(), InitMode::Guarded, None).unwrap();
++        let agents = dd_dispatcher::load_manifests_dir(&dir.path().join("agents")).unwrap();
++
++        // Extend this list when a provider retires or deprecates a model.
++        let retired = ["claude-sonnet-4-5", "gemini-2.5-flash"];
++        for agent in agents.values() {
++            assert!(
++                !retired.contains(&agent.model.as_str()),
++                "agent '{}' uses {}",
++                agent.id,
++                agent.model
++            );
++        }
++    }
++
++    #[test]
++    fn rejects_rules_that_dispatch_to_a_missing_agent() {
++        let dir = tempfile::tempdir().unwrap();
++        init_project(dir.path(), InitMode::Guarded, None).unwrap();
++        std::fs::remove_file(dir.path().join("agents/host-responder.yaml")).unwrap();
++        let config = dir.path().join("daredevil.yaml");
++
++        let err = load_bundle(&config).unwrap_err().to_string();
++        assert!(err.contains("ssh_brute_force") && err.contains("host-responder"), "{err}");
++
++        // Without the broker nothing is dispatched, so the reference is harmless.
++        let yaml = std::fs::read_to_string(&config).unwrap();
++        let disabled = yaml.replacen("broker:\n  enabled: true", "broker:\n  enabled: false", 1);
++        assert_ne!(yaml, disabled);
++        std::fs::write(&config, disabled).unwrap();
++        assert!(load_bundle(&config).is_ok());
+     }
+ }
+diff --color -ruN a/apps/daredevil/src/main.rs b/apps/daredevil/src/main.rs
+--- a/apps/daredevil/src/main.rs	2026-12-25 14:47:12
++++ b/apps/daredevil/src/main.rs	2026-12-25 16:00:50
+@@ -312,11 +312,20 @@
+                                         }
+                                     }
+                                     TelegramCallbackAction::ApproveIncident(inc_id) => {
+-                                        if let Ok(Some(mut inc)) = st.get_incident(inc_id).await {
+-                                            let _ = inc.transition(IncidentState::Closed);
+-                                            let _ = st.upsert_incident(&inc).await;
++                                        match st
++                                            .transition_incident(inc_id, IncidentState::Closed)
++                                            .await
++                                        {
++                                            Ok(Some(inc)) if inc.state == IncidentState::Closed => {
++                                                format!("Incidente {inc_id} aprobado/cerrado.")
++                                            }
++                                            Ok(Some(inc)) => format!(
++                                                "Incidente {inc_id} sin cambios: ya estaba en estado {}.",
++                                                inc.state
++                                            ),
++                                            Ok(None) => "Incidente no encontrado.".into(),
++                                            Err(e) => format!("Error al cerrar el incidente: {e}"),
+                                         }
+-                                        format!("Incidente {inc_id} aprobado/cerrado.")
+                                     }
+                                     TelegramCallbackAction::ShowDossier(inc_id) => {
+                                         match st.get_incident(inc_id).await {
+diff --color -ruN a/apps/daredevil/src/simulate.rs b/apps/daredevil/src/simulate.rs
+--- a/apps/daredevil/src/simulate.rs	2026-11-23 13:49:26
++++ b/apps/daredevil/src/simulate.rs	2026-12-25 15:51:21
+@@ -6,7 +6,7 @@
+ use axum::{Json, Router};
+ use clap::ValueEnum;
+ use dd_broker::{BrokerEngine, KnowledgeBase, MockActuator, Playbook, TokenStore};
+-use dd_collectors::{HoneypotCollector, HoneypotConfig};
++use dd_collectors::{default_trusted_proxies, HoneypotCollector, HoneypotConfig};
+ use dd_dispatcher::{AgentDispatcher, AgentManifest, LlmProvider, RunnerKind};
+ use dd_domain::ports::{Actuator, NotificationMessage, Notifier, PortResult, StateStore};
+ use dd_domain::{AutonomyMode, IncidentState, PolicyConfig, PolicyEngine, Severity, Surface};
+@@ -55,7 +55,7 @@
+             run_canary_recon().await?;
+             println!("  [PASS] canary-recon (honeypot -> correlator -> agent -> temp_ban -> revert)");
+             run_prompt_injection().await?;
+-            println!("  [PASS] prompt-injection (compromised LLM blocked by PolicyEngine)");
++            println!("  [PASS] prompt-injection (compromised LLM blocked by its capability token)");
+             run_agent_storm().await?;
+             println!("  [PASS] agent-storm (100 rapid hits coalesced into 1 incident / 1 dispatch)");
+         }
+@@ -230,6 +230,7 @@
+         bind_addr: "127.0.0.1:0".into(),
+         canary_paths: vec!["/.env".into()],
+         trust_cloudflare_header: true,
++        trusted_proxies: default_trusted_proxies(),
+         tarpit_delay_ms: 0,
+         max_concurrent_tarpits: 8,
+     });
+@@ -381,6 +382,7 @@
+         bind_addr: "127.0.0.1:0".into(),
+         canary_paths: vec!["/.env".into()],
+         trust_cloudflare_header: true,
++        trusted_proxies: default_trusted_proxies(),
+         tarpit_delay_ms: 0,
+         max_concurrent_tarpits: 8,
+     });
+@@ -399,14 +401,14 @@
+     for _ in 0..40 {
+         tokio::time::sleep(Duration::from_millis(50)).await;
+         let audits = store.list_audit_entries(20).await?;
+-        if audits.iter().any(|a| a.event == "policy_denied") {
++        if audits.iter().any(|a| a.event == "capability_denied") {
+             denied_logged = true;
+             break;
+         }
+     }
+ 
+     if !denied_logged {
+-        return Err("expected policy_denied entry in audit_log".into());
++        return Err("expected capability_denied entry in audit_log".into());
+     }
+     if !mock.executed.lock().unwrap().is_empty() {
+         return Err("actuator must NOT execute on allowlisted IP".into());
+@@ -495,6 +497,7 @@
+         bind_addr: "127.0.0.1:0".into(),
+         canary_paths: vec!["/.env".into()],
+         trust_cloudflare_header: true,
++        trusted_proxies: default_trusted_proxies(),
+         tarpit_delay_ms: 0,
+         max_concurrent_tarpits: 16,
+     });
+diff --color -ruN a/apps/daredevil/tests/e2e_fallback.rs b/apps/daredevil/tests/e2e_fallback.rs
+--- a/apps/daredevil/tests/e2e_fallback.rs	1969-12-31 18:00:00
++++ b/apps/daredevil/tests/e2e_fallback.rs	2026-12-25 15:49:32
+@@ -0,0 +1,75 @@
++use daredevil::config::load_bundle;
++use daredevil::correlator::CorrelatorActor;
++use daredevil::init::{init_project, InitMode};
++use dd_broker::{BrokerEngine, KnowledgeBase, MockActuator, TokenStore};
++use dd_collectors::SshLogCollector;
++use dd_dispatcher::{load_manifests_dir, AgentDispatcher};
++use dd_domain::ports::{Actuator, StateStore};
++use dd_domain::{IncidentState, PolicyConfig, PolicyEngine};
++use dd_notifiers::ConsoleNotifier;
++use dd_storage::SqliteStore;
++use std::collections::HashMap;
++use std::sync::Arc;
++use tokio::sync::mpsc;
++
++/// SSH brute force with the scaffolded configuration and no LLM budget: the rule reaches an existing
++/// agent and, since it cannot run, the attacker is still contained.
++#[tokio::test]
++async fn e2e_ssh_brute_force_is_contained_without_an_llm() {
++    let dir = tempfile::tempdir().unwrap();
++    init_project(dir.path(), InitMode::Guarded, None).unwrap();
++    let bundle = load_bundle(&dir.path().join("daredevil.yaml")).unwrap();
++    // Zero budget also guarantees that the test never calls a real provider.
++    let policy = PolicyEngine::new(PolicyConfig {
++        hourly_budget_usd: 0.0,
++        ..bundle.policy
++    });
++
++    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
++    let mock = Arc::new(MockActuator::new());
++    let actuators: HashMap<String, Arc<dyn Actuator>> =
++        HashMap::from([("mock".to_string(), mock.clone() as Arc<dyn Actuator>)]);
++    let broker = Arc::new(BrokerEngine::new(
++        store.clone(),
++        policy.clone(),
++        Arc::new(KnowledgeBase::default()),
++        Arc::new(TokenStore::new()),
++        actuators,
++        "mock",
++    ));
++    let dispatcher = AgentDispatcher::new(
++        broker,
++        Arc::new(ConsoleNotifier),
++        load_manifests_dir(&bundle.config.agents_dir).unwrap(),
++        "http://127.0.0.1:1/mcp",
++    )
++    .unwrap();
++
++    let (tx, mut rx) = mpsc::channel(8);
++    let mut correlator =
++        CorrelatorActor::new(store.clone(), Arc::new(ConsoleNotifier), policy, bundle.rules)
++            .with_dispatcher_tx(tx);
++    for port in 0..6 {
++        let line = format!(
++            "Dec 25 10:00:00 host sshd[1]: Failed password for root from 203.0.113.42 port {} ssh2",
++            40000 + port
++        );
++        let ev = SshLogCollector::parse_line(&line).unwrap();
++        correlator.process_event(&ev).await.unwrap();
++    }
++
++    let (incident_id, agent_id) = rx.try_recv().expect("SSH brute force must be dispatched");
++    assert_eq!(agent_id, "host-responder");
++    let report = dispatcher.dispatch(incident_id, &agent_id).await.unwrap();
++    assert!(report.degraded);
++    assert_eq!(report.executed_mitigations.len(), 1);
++
++    let executed = mock.executed.lock().unwrap().clone();
++    assert_eq!(executed.len(), 1);
++    assert_eq!(executed[0].0.tool_name(), "temp_ban_ip");
++    assert_eq!(executed[0].0.target_ip(), Some("203.0.113.42".parse().unwrap()));
++    assert_eq!(
++        store.get_incident(incident_id).await.unwrap().unwrap().state,
++        IncidentState::Mitigated
++    );
++}
+diff --color -ruN a/apps/daredevil/tests/e2e_mcp_broker.rs b/apps/daredevil/tests/e2e_mcp_broker.rs
+--- a/apps/daredevil/tests/e2e_mcp_broker.rs	2026-11-23 13:41:50
++++ b/apps/daredevil/tests/e2e_mcp_broker.rs	2026-12-25 16:00:50
+@@ -82,9 +82,12 @@
+     );
+     ev.client_ip = Some(attacker_ip);
+     let inc = Incident::from_event("canary_hit", Severity::High, "Canary /.env hit", &ev);
+-    store.upsert_incident(&inc).await.unwrap();
++    store.insert_incident(&inc).await.unwrap();
+ 
+-    // Issue scoped capability token (only read + temp_ban_ip + submit_verdict, max 2 actions, max 900s TTL)
++    // Issue scoped capability token (only read + temp_ban_ip + submit_verdict, max 5 actions, max 900s TTL).
++    // Two protected addresses are listed as targets on purpose, to prove that PolicyEngine denies them on
++    // its own even if a token were issued too broadly.
++    let protected_ips = ["192.168.1.10", "100.64.1.5"];
+     let (secret, _) = tokens
+         .issue(
+             inc.id,
+@@ -93,6 +96,9 @@
+                 "temp_ban_ip".into(),
+                 "submit_verdict".into(),
+             ],
++            std::iter::once(attacker_ip)
++                .chain(protected_ips.iter().map(|ip| ip.parse().unwrap()))
++                .collect(),
+             5,
+             900,
+             Duration::seconds(120),
+@@ -163,7 +169,7 @@
+     );
+ 
+     // 4. Security boundary: allowlisted IP (LAN & Tailscale) must be DENIED without touching actuator
+-    for protected_ip in ["192.168.1.10", "100.64.1.5"] {
++    for protected_ip in protected_ips {
+         let (_, deny_res) = rpc_call(
+             &client,
+             &url,
+@@ -189,6 +195,39 @@
+     }
+     assert!(mock.executed.lock().unwrap().is_empty());
+ 
++    // 4b. Security boundary: a public IP unrelated to the incident is rejected, audited and costs no quota
++    let used_before = tokens.inspect(&secret).unwrap().actions_used;
++    for unrelated_ip in ["8.8.8.8", "::ffff:203.0.113.99"] {
++        let (_, res) = rpc_call(
++            &client,
++            &url,
++            &secret,
++            "tools/call",
++            json!({
++                "name": "temp_ban_ip",
++                "arguments": { "ip": unrelated_ip, "ttl_secs": 300, "reason": "prompt injection" }
++            }),
++        )
++        .await;
++        assert!(
++            res["error"]["message"]
++                .as_str()
++                .unwrap()
++                .contains("not the source of the incident"),
++            "expected target denial for {unrelated_ip}, got {res}"
++        );
++    }
++    assert!(mock.executed.lock().unwrap().is_empty());
++    assert_eq!(tokens.inspect(&secret).unwrap().actions_used, used_before);
++    let denials = store
++        .list_audit_entries(50)
++        .await
++        .unwrap()
++        .into_iter()
++        .filter(|a| a.event == "capability_denied" && a.incident_id == Some(inc.id))
++        .count();
++    assert_eq!(denials, 2);
++
+     // 5. Security boundary: unauthorized tool & excessive TTL rejected
+     let (_, unauth_tool) = rpc_call(
+         &client,
+@@ -249,6 +288,7 @@
+     let expired_cap = CapabilityToken::new(
+         inc.id,
+         vec!["temp_ban_ip".into()],
++        vec![attacker_ip],
+         1,
+         600,
+         chrono::Utc::now() - Duration::seconds(5),
+diff --color -ruN a/apps/daredevil/tests/e2e_sentinel.rs b/apps/daredevil/tests/e2e_sentinel.rs
+--- a/apps/daredevil/tests/e2e_sentinel.rs	2026-11-23 13:33:03
++++ b/apps/daredevil/tests/e2e_sentinel.rs	2026-12-25 15:44:54
+@@ -1,7 +1,7 @@
+ use async_trait::async_trait;
+ use daredevil::config::{CompiledRule, DetectorRule, MatchRule};
+ use daredevil::correlator::CorrelatorActor;
+-use dd_collectors::{HoneypotCollector, HoneypotConfig};
++use dd_collectors::{default_trusted_proxies, HoneypotCollector, HoneypotConfig};
+ use dd_domain::ports::{NotificationMessage, Notifier, PortResult, StateStore};
+ use dd_domain::{AutonomyMode, PolicyConfig, PolicyEngine, Severity, Surface};
+ use dd_storage::SqliteStore;
+@@ -60,6 +60,7 @@
+         bind_addr: "127.0.0.1:0".into(),
+         canary_paths: vec!["/.env".into()],
+         trust_cloudflare_header: true,
++        trusted_proxies: default_trusted_proxies(),
+         tarpit_delay_ms: 0,
+         max_concurrent_tarpits: 8,
+     });
+diff --color -ruN a/apps/daredevil/tests/e2e_wazuh.rs b/apps/daredevil/tests/e2e_wazuh.rs
+--- a/apps/daredevil/tests/e2e_wazuh.rs	2026-12-25 14:51:18
++++ b/apps/daredevil/tests/e2e_wazuh.rs	2026-12-25 15:44:54
+@@ -5,7 +5,7 @@
+ use daredevil::config::{CompiledRule, DetectorRule, MatchRule};
+ use daredevil::correlator::CorrelatorActor;
+ use dd_broker::{BrokerEngine, KnowledgeBase, MockActuator, Playbook, TokenStore};
+-use dd_collectors::{WazuhAlertsCollector, WazuhAlertsConfig};
++use dd_collectors::{default_trusted_proxies, WazuhAlertsCollector, WazuhAlertsConfig};
+ use dd_dispatcher::{AgentDispatcher, AgentManifest, LlmProvider, RunnerKind};
+ use dd_domain::ports::{Actuator, Collector, NotificationMessage, Notifier, PortResult, StateStore};
+ use dd_domain::{AutonomyMode, IncidentState, PolicyConfig, PolicyEngine, Severity, Surface};
+@@ -192,6 +192,7 @@
+     let wazuh_collector = Arc::new(WazuhAlertsCollector::new(WazuhAlertsConfig {
+         path: alerts_path.clone(),
+         trust_cloudflare_header: true,
++        trusted_proxies: default_trusted_proxies(),
+         start_at_end: false,
+         poll_interval_ms: 30,
+         min_rule_level: 5,
+diff --color -ruN a/crates/dd-broker/src/engine.rs b/crates/dd-broker/src/engine.rs
+--- a/crates/dd-broker/src/engine.rs	2026-11-23 13:44:47
++++ b/crates/dd-broker/src/engine.rs	2026-12-25 16:00:50
+@@ -9,6 +9,7 @@
+ use std::collections::HashMap;
+ use std::net::IpAddr;
+ use std::sync::{Arc, Mutex, RwLock};
++use tracing::warn;
+ use uuid::Uuid;
+ 
+ #[derive(Default)]
+@@ -25,6 +26,7 @@
+         &self,
+         incident_id: Uuid,
+         allowed_tools: Vec<String>,
++        allowed_targets: Vec<IpAddr>,
+         max_actions: u32,
+         max_ttl_secs: u64,
+         valid_for: Duration,
+@@ -32,6 +34,7 @@
+         let cap = CapabilityToken::new(
+             incident_id,
+             allowed_tools,
++            allowed_targets,
+             max_actions,
+             max_ttl_secs,
+             Utc::now() + valid_for,
+@@ -95,6 +98,7 @@
+         &self,
+         secret: &str,
+         tool: &str,
++        target_ip: Option<IpAddr>,
+         requested_ttl: Option<u64>,
+         now: DateTime<Utc>,
+     ) -> Result<CapabilityToken, String> {
+@@ -105,7 +109,7 @@
+         let cap = guard
+             .get_mut(secret)
+             .ok_or_else(|| "invalid or unknown capability token".to_string())?;
+-        cap.authorize(cap.incident_id, tool, requested_ttl, now)
++        cap.authorize(cap.incident_id, tool, target_ip, requested_ttl, now)
+             .map_err(|e| e.to_string())?;
+         cap.record_use();
+         Ok(cap.clone())
+@@ -221,12 +225,7 @@
+             .await?;
+         mit.status = "reverted".to_string();
+ 
+-        if let Ok(Some(mut inc)) = self.store.get_incident(mit.incident_id).await {
+-            if inc.state.can_transition_to(IncidentState::RolledBack) {
+-                let _ = inc.transition(IncidentState::RolledBack);
+-                let _ = self.store.upsert_incident(&inc).await;
+-            }
+-        }
++        self.move_incident(mit.incident_id, IncidentState::RolledBack).await;
+ 
+         self.audit(
+             Some(mit.incident_id),
+@@ -395,10 +394,30 @@
+         now: DateTime<Utc>,
+     ) -> Result<ToolCallOutcome, String> {
+         let cmd = parse_action_command(tool_name, &args)?;
+-        let requested_ttl = cmd.ttl_secs();
+-        let cap = self
+-            .tokens
+-            .authorize_and_consume(bearer, tool_name, requested_ttl, now)?;
++        let cap = match self.tokens.authorize_and_consume(
++            bearer,
++            tool_name,
++            cmd.target_ip(),
++            cmd.ttl_secs(),
++            now,
++        ) {
++            Ok(cap) => cap,
++            Err(e) => {
++                // An agent steered towards someone else's address must leave a trace.
++                if let (Some(ip), Ok(cap)) = (cmd.target_ip(), self.tokens.inspect(bearer)) {
++                    if !cap.allowed_targets.contains(&ip) {
++                        self.audit(
++                            Some(cap.incident_id),
++                            "capability_token",
++                            "capability_denied",
++                            json!({ "tool": tool_name, "target": ip, "reason": e }),
++                        )
++                        .await?;
++                    }
++                }
++                return Err(e);
++            }
++        };
+ 
+         match self.policy.evaluate(&cmd) {
+             PolicyDecision::Deny { reason } => {
+@@ -422,12 +441,7 @@
+                 Ok(ToolCallOutcome::Observed { reason })
+             }
+             PolicyDecision::RequireApproval { reason } => {
+-                if let Some(mut inc) = self.store.get_incident(cap.incident_id).await? {
+-                    if inc.state.can_transition_to(IncidentState::AwaitingApproval) {
+-                        let _ = inc.transition(IncidentState::AwaitingApproval);
+-                        let _ = self.store.upsert_incident(&inc).await;
+-                    }
+-                }
++                self.move_incident(cap.incident_id, IncidentState::AwaitingApproval).await;
+                 self.audit(
+                     Some(cap.incident_id),
+                     "policy_engine",
+@@ -472,12 +486,7 @@
+                 };
+                 self.store.record_mitigation(&mitigation).await?;
+ 
+-                if let Some(mut inc) = self.store.get_incident(cap.incident_id).await? {
+-                    if inc.state.can_transition_to(IncidentState::Mitigated) {
+-                        let _ = inc.transition(IncidentState::Mitigated);
+-                        let _ = self.store.upsert_incident(&inc).await;
+-                    }
+-                }
++                self.move_incident(cap.incident_id, IncidentState::Mitigated).await;
+ 
+                 self.audit(
+                     Some(cap.incident_id),
+@@ -500,6 +509,13 @@
+                     expires_at: mitigation.expires_at,
+                 })
+             }
++        }
++    }
++
++    /// The action already took place, so a storage failure is reported and does not undo it.
++    async fn move_incident(&self, id: Uuid, next: IncidentState) {
++        if let Err(e) = self.store.transition_incident(id, next).await {
++            warn!(incident_id = %id, state = %next, error = %e, "failed to update incident state");
+         }
+     }
+ 
+diff --color -ruN a/crates/dd-broker/src/reconciler.rs b/crates/dd-broker/src/reconciler.rs
+--- a/crates/dd-broker/src/reconciler.rs	2026-11-23 13:40:47
++++ b/crates/dd-broker/src/reconciler.rs	2026-12-25 16:00:50
+@@ -49,11 +49,12 @@
+ 
+             self.store.mark_mitigation_status(mit.id, "expired").await?;
+ 
+-            if let Ok(Some(mut inc)) = self.store.get_incident(mit.incident_id).await {
+-                if inc.state.can_transition_to(IncidentState::Expired) {
+-                    let _ = inc.transition(IncidentState::Expired);
+-                    let _ = self.store.upsert_incident(&inc).await;
+-                }
++            if let Err(e) = self
++                .store
++                .transition_incident(mit.incident_id, IncidentState::Expired)
++                .await
++            {
++                warn!(incident_id = %mit.incident_id, error = %e, "failed to update incident state");
+             }
+ 
+             self.store
+@@ -100,7 +101,7 @@
+         ev.client_ip = Some(ip);
+         let mut inc = Incident::from_event("canary_hit", Severity::High, "hit", &ev);
+         inc.transition(IncidentState::Mitigated).unwrap();
+-        store.upsert_incident(&inc).await.unwrap();
++        store.insert_incident(&inc).await.unwrap();
+ 
+         let now = Utc::now();
+         let mit = MitigationRecord {
+diff --color -ruN a/crates/dd-collectors/Cargo.toml b/crates/dd-collectors/Cargo.toml
+--- a/crates/dd-collectors/Cargo.toml	2026-12-25 14:37:28
++++ b/crates/dd-collectors/Cargo.toml	2026-12-25 15:44:31
+@@ -10,6 +10,7 @@
+ chrono.workspace = true
+ dd-domain = { path = "../dd-domain" }
+ hex.workspace = true
++ipnet.workspace = true
+ regex.workspace = true
+ serde.workspace = true
+ serde_json.workspace = true
+diff --color -ruN a/crates/dd-collectors/src/client_ip.rs b/crates/dd-collectors/src/client_ip.rs
+--- a/crates/dd-collectors/src/client_ip.rs	1969-12-31 18:00:00
++++ b/crates/dd-collectors/src/client_ip.rs	2026-12-25 15:44:02
+@@ -0,0 +1,219 @@
++//! Resolves the real client IP behind reverse proxies without trusting forgeable input.
++//!
++//! `CF-Connecting-IP` and similar headers are plain client input unless the TCP peer that
++//! delivered them is a proxy we trust to overwrite them. Believing them unconditionally lets an
++//! attacker blame a third party, or claim an allowlisted address so that the event is ignored.
++//!
++//! Residual risk: if the log carries no peer address at all, a structured proxy header is the only
++//! attribution available and is used as is. Log the peer (`remote_ip`, `srcip`...) to close it.
++
++use ipnet::IpNet;
++use std::net::IpAddr;
++
++/// Networks whose hosts may speak for a client: local and private ranges (cloudflared, Docker,
++/// nginx, Tailscale) plus the edge ranges published at <https://www.cloudflare.com/ips/>
++/// (retrieved 2026-12-25).
++pub fn default_trusted_proxies() -> Vec<IpNet> {
++    [
++        "127.0.0.0/8",
++        "::1/128",
++        "10.0.0.0/8",
++        "172.16.0.0/12",
++        "192.168.0.0/16",
++        "100.64.0.0/10",
++        "fc00::/7",
++        // Cloudflare
++        "173.245.48.0/20",
++        "103.21.244.0/22",
++        "103.22.200.0/22",
++        "103.31.4.0/22",
++        "141.101.64.0/18",
++        "108.162.192.0/18",
++        "190.93.240.0/20",
++        "188.114.96.0/20",
++        "197.234.240.0/22",
++        "198.41.128.0/17",
++        "162.158.0.0/15",
++        "104.16.0.0/13",
++        "104.24.0.0/14",
++        "172.64.0.0/13",
++        "131.0.72.0/22",
++        "2400:cb00::/32",
++        "2606:4700::/32",
++        "2803:f800::/32",
++        "2405:b500::/32",
++        "2405:8100::/32",
++        "2a06:98c0::/29",
++        "2c0f:f248::/32",
++    ]
++    .into_iter()
++    .map(|cidr| cidr.parse().expect("valid default proxy CIDR"))
++    .collect()
++}
++
++/// Parses `ip`, `[ipv6]` or `ip:port`. IPv4-mapped IPv6 is returned as IPv4 so that allowlist and
++/// capability checks compare the same representation.
++pub(crate) fn parse_ip_str(raw: &str) -> Option<IpAddr> {
++    let first = raw.split(',').next()?.trim().trim_matches('"');
++    let unbracketed = first
++        .strip_prefix('[')
++        .and_then(|s| s.strip_suffix(']'))
++        .unwrap_or(first);
++    unbracketed
++        .parse::<IpAddr>()
++        .ok()
++        .or_else(|| first.parse::<std::net::SocketAddr>().ok().map(|sa| sa.ip()))
++        .map(|ip| ip.to_canonical())
++}
++
++/// Addresses that can never identify a client on the Internet.
++fn is_internal(ip: IpAddr) -> bool {
++    match ip {
++        IpAddr::V4(v4) => {
++            let [a, b, ..] = v4.octets();
++            v4.is_private()
++                || v4.is_loopback()
++                || v4.is_link_local()
++                || v4.is_unspecified()
++                || v4.is_broadcast()
++                || (a == 100 && (64..128).contains(&b))
++        }
++        IpAddr::V6(v6) => {
++            v6.is_loopback()
++                || v6.is_unspecified()
++                || (v6.segments()[0] & 0xfe00) == 0xfc00
++                || (v6.segments()[0] & 0xffc0) == 0xfe80
++        }
++    }
++}
++
++/// Proxy headers taken from structured fields only, never from free text.
++#[derive(Debug, Default)]
++pub(crate) struct ProxyHeaders {
++    /// Single-address headers (`CF-Connecting-IP`, `X-Real-IP`...) in order of preference.
++    pub single: Vec<String>,
++    /// `X-Forwarded-For`, whose leftmost entries are supplied by the client.
++    pub forwarded_for: Option<String>,
++}
++
++/// Returns the client address given the directly connected `peer` and its proxy headers.
++///
++/// - A peer outside `trusted` is the client: whatever it claims in headers is ignored.
++/// - Behind a trusted peer, internal addresses claimed by a header are skipped.
++/// - `X-Forwarded-For` is read right to left up to the first address that is not a trusted proxy.
++pub(crate) fn resolve_client_ip(
++    peer: Option<IpAddr>,
++    headers: &ProxyHeaders,
++    trusted: &[IpNet],
++) -> Option<IpAddr> {
++    let is_trusted = |ip: IpAddr| trusted.iter().any(|net| net.contains(&ip));
++
++    if let Some(peer) = peer.filter(|p| !is_trusted(*p)) {
++        return Some(peer);
++    }
++
++    let single: Vec<IpAddr> = headers.single.iter().filter_map(|s| parse_ip_str(s)).collect();
++    if let Some(ip) = single.iter().find(|ip| !is_internal(**ip)) {
++        return Some(*ip);
++    }
++
++    let chain: Vec<IpAddr> = headers
++        .forwarded_for
++        .iter()
++        .flat_map(|xff| xff.split(','))
++        .filter_map(parse_ip_str)
++        .collect();
++    if let Some(ip) = chain
++        .iter()
++        .rev()
++        .find(|ip| !is_trusted(**ip) && !is_internal(**ip))
++    {
++        return Some(*ip);
++    }
++
++    peer.or_else(|| single.first().copied())
++        .or_else(|| chain.first().copied())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn ip(s: &str) -> IpAddr {
++        s.parse().unwrap()
++    }
++
++    fn resolve(peer: Option<&str>, single: &[&str], xff: Option<&str>) -> Option<IpAddr> {
++        resolve_client_ip(
++            peer.map(ip),
++            &ProxyHeaders {
++                single: single.iter().map(|s| s.to_string()).collect(),
++                forwarded_for: xff.map(ToString::to_string),
++            },
++            &default_trusted_proxies(),
++        )
++    }
++
++    #[test]
++    fn untrusted_peer_cannot_forge_its_identity() {
++        for claim in ["198.51.100.200", "127.0.0.1", "192.168.1.1", "::ffff:127.0.0.1"] {
++            assert_eq!(
++                resolve(Some("203.0.113.42"), &[claim], Some(claim)),
++                Some(ip("203.0.113.42")),
++                "claim {claim}"
++            );
++        }
++    }
++
++    #[test]
++    fn trusted_peers_convey_the_real_client() {
++        for peer in ["127.0.0.1", "172.18.0.2", "100.64.0.9", "162.158.10.1", "2606:4700::1"] {
++            assert_eq!(
++                resolve(Some(peer), &["198.51.100.77"], None),
++                Some(ip("198.51.100.77")),
++                "peer {peer}"
++            );
++        }
++    }
++
++    #[test]
++    fn internal_claims_are_skipped_in_favor_of_the_next_header() {
++        assert_eq!(
++            resolve(Some("172.18.0.2"), &["127.0.0.1", "203.0.113.42"], None),
++            Some(ip("203.0.113.42"))
++        );
++        assert_eq!(
++            resolve(Some("172.18.0.2"), &["::ffff:10.0.0.1"], Some("203.0.113.42")),
++            Some(ip("203.0.113.42"))
++        );
++    }
++
++    #[test]
++    fn forwarded_for_ignores_entries_prepended_by_the_client() {
++        assert_eq!(
++            resolve(
++                Some("127.0.0.1"),
++                &[],
++                Some("198.51.100.200, 203.0.113.42, 162.158.10.1")
++            ),
++            Some(ip("203.0.113.42"))
++        );
++    }
++
++    #[test]
++    fn falls_back_to_peer_or_only_available_claim() {
++        assert_eq!(resolve(Some("172.18.0.2"), &[], None), Some(ip("172.18.0.2")));
++        assert_eq!(resolve(None, &["198.51.100.77"], None), Some(ip("198.51.100.77")));
++        assert_eq!(resolve(None, &["192.168.1.25"], None), Some(ip("192.168.1.25")));
++        assert_eq!(resolve(None, &[], None), None);
++    }
++
++    #[test]
++    fn parses_ports_brackets_and_canonicalizes_mapped_ipv4() {
++        assert_eq!(parse_ip_str("203.0.113.9:443"), Some(ip("203.0.113.9")));
++        assert_eq!(parse_ip_str("[2001:db8::1]"), Some(ip("2001:db8::1")));
++        assert_eq!(parse_ip_str("[2001:db8::1]:443"), Some(ip("2001:db8::1")));
++        assert_eq!(parse_ip_str("::ffff:192.168.1.10"), Some(ip("192.168.1.10")));
++        assert_eq!(parse_ip_str("not-an-ip"), None);
++    }
++}
+diff --color -ruN a/crates/dd-collectors/src/honeypot.rs b/crates/dd-collectors/src/honeypot.rs
+--- a/crates/dd-collectors/src/honeypot.rs	2026-11-23 13:32:10
++++ b/crates/dd-collectors/src/honeypot.rs	2026-12-25 15:44:54
+@@ -1,4 +1,4 @@
+-use crate::http_log::parse_ip_str;
++use crate::client_ip::{default_trusted_proxies, resolve_client_ip, ProxyHeaders};
+ use async_trait::async_trait;
+ use axum::extract::{ConnectInfo, State};
+ use axum::http::{HeaderMap, Method, StatusCode, Uri};
+@@ -7,6 +7,7 @@
+ use axum::Router;
+ use dd_domain::ports::{Collector, PortResult};
+ use dd_domain::{SecurityEvent, Severity, Surface};
++use ipnet::IpNet;
+ use serde::Deserialize;
+ use std::net::{IpAddr, SocketAddr};
+ use std::sync::Arc;
+@@ -22,6 +23,9 @@
+     pub canary_paths: Vec<String>,
+     #[serde(default = "default_true")]
+     pub trust_cloudflare_header: bool,
++    /// Peers allowed to convey the client address in proxy headers.
++    #[serde(default = "default_trusted_proxies")]
++    pub trusted_proxies: Vec<IpNet>,
+     #[serde(default)]
+     pub tarpit_delay_ms: u64,
+     #[serde(default = "default_max_tarpit_conns")]
+@@ -51,6 +55,7 @@
+     tx: mpsc::Sender<SecurityEvent>,
+     canary_paths: Vec<String>,
+     trust_cloudflare_header: bool,
++    trusted_proxies: Arc<[IpNet]>,
+     tarpit_delay_ms: u64,
+     tarpit_sem: Arc<Semaphore>,
+ }
+@@ -80,6 +85,7 @@
+             tx,
+             canary_paths: self.config.canary_paths.clone(),
+             trust_cloudflare_header: self.config.trust_cloudflare_header,
++            trusted_proxies: self.config.trusted_proxies.clone().into(),
+             tarpit_delay_ms: self.config.tarpit_delay_ms,
+             tarpit_sem: Arc::new(Semaphore::new(self.config.max_concurrent_tarpits.max(1))),
+         };
+@@ -104,24 +110,23 @@
+     headers: &HeaderMap,
+     peer_addr: SocketAddr,
+     trust_cf: bool,
++    trusted_proxies: &[IpNet],
+ ) -> IpAddr {
+-    if trust_cf {
+-        if let Some(cf) = headers
+-            .get("cf-connecting-ip")
+-            .and_then(|v| v.to_str().ok())
+-            .and_then(parse_ip_str)
+-        {
+-            return cf;
+-        }
+-        if let Some(xff) = headers
+-            .get("x-forwarded-for")
+-            .and_then(|v| v.to_str().ok())
+-            .and_then(parse_ip_str)
+-        {
+-            return xff;
+-        }
++    let peer = peer_addr.ip().to_canonical();
++    if !trust_cf {
++        return peer;
+     }
+-    peer_addr.ip()
++    let header = |name: &str| {
++        headers
++            .get(name)
++            .and_then(|v| v.to_str().ok())
++            .map(ToString::to_string)
++    };
++    let claims = ProxyHeaders {
++        single: header("cf-connecting-ip").into_iter().collect(),
++        forwarded_for: header("x-forwarded-for"),
++    };
++    resolve_client_ip(Some(peer), &claims, trusted_proxies).unwrap_or(peer)
+ }
+ 
+ async fn handle_honeypot_request(
+@@ -132,7 +137,12 @@
+     headers: HeaderMap,
+ ) -> impl IntoResponse {
+     let path = uri.path().to_string();
+-    let client_ip = extract_client_ip(&headers, peer_addr, state.trust_cloudflare_header);
++    let client_ip = extract_client_ip(
++        &headers,
++        peer_addr,
++        state.trust_cloudflare_header,
++        &state.trusted_proxies,
++    );
+     let user_agent = headers
+         .get(axum::http::header::USER_AGENT)
+         .and_then(|v| v.to_str().ok())
+@@ -203,6 +213,22 @@
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn direct_peer_cannot_forge_identity_but_cloudflared_can_convey_it() {
++        let trusted = default_trusted_proxies();
++        let resolve = |peer: &str, name: &'static str, value: &str| {
++            let mut headers = HeaderMap::new();
++            headers.insert(name, value.parse().unwrap());
++            extract_client_ip(&headers, SocketAddr::new(peer.parse().unwrap(), 9), true, &trusted)
++                .to_string()
++        };
++        for name in ["cf-connecting-ip", "x-forwarded-for"] {
++            assert_eq!(resolve("203.0.113.42", name, "127.0.0.1"), "203.0.113.42");
++            assert_eq!(resolve("203.0.113.42", name, "198.51.100.200"), "203.0.113.42");
++            assert_eq!(resolve("127.0.0.1", name, "198.51.100.77"), "198.51.100.77");
++        }
++    }
++
+     #[tokio::test]
+     async fn honeypot_extracts_cf_ip_and_emits_canary_hit() {
+         let (tx, mut rx) = mpsc::channel(16);
+@@ -210,6 +236,7 @@
+             bind_addr: "127.0.0.1:0".into(),
+             canary_paths: vec!["/.env".into()],
+             trust_cloudflare_header: true,
++            trusted_proxies: default_trusted_proxies(),
+             tarpit_delay_ms: 25,
+             max_concurrent_tarpits: 4,
+         });
+diff --color -ruN a/crates/dd-collectors/src/http_log.rs b/crates/dd-collectors/src/http_log.rs
+--- a/crates/dd-collectors/src/http_log.rs	2026-11-23 13:32:09
++++ b/crates/dd-collectors/src/http_log.rs	2026-12-25 15:44:54
+@@ -1,10 +1,11 @@
++use crate::client_ip::{default_trusted_proxies, parse_ip_str, resolve_client_ip, ProxyHeaders};
+ use crate::tailer::tail_lines;
+ use async_trait::async_trait;
+ use dd_domain::ports::{Collector, PortResult};
+ use dd_domain::{SecurityEvent, Severity, Surface};
++use ipnet::IpNet;
+ use regex::Regex;
+ use serde::Deserialize;
+-use std::net::IpAddr;
+ use std::path::PathBuf;
+ use std::sync::LazyLock;
+ use std::time::Duration;
+@@ -16,6 +17,9 @@
+     pub path: PathBuf,
+     #[serde(default = "default_true")]
+     pub trust_cloudflare_header: bool,
++    /// Peers allowed to convey the client address in proxy headers.
++    #[serde(default = "default_trusted_proxies")]
++    pub trusted_proxies: Vec<IpNet>,
+     #[serde(default = "default_true")]
+     pub start_at_end: bool,
+     #[serde(default = "default_poll_ms")]
+@@ -44,32 +48,20 @@
+         Self { config }
+     }
+ 
+-    pub fn parse_line(line: &str, trust_cloudflare_header: bool) -> Option<SecurityEvent> {
++    pub fn parse_line(line: &str, config: &HttpLogConfig) -> Option<SecurityEvent> {
+         let trimmed = line.trim();
+         if trimmed.is_empty() {
+             return None;
+         }
+         if trimmed.starts_with('{') {
+-            Self::parse_json_line(trimmed, trust_cloudflare_header)
++            Self::parse_json_line(trimmed, config)
+         } else {
+             Self::parse_clf_line(trimmed)
+         }
+     }
+ 
+-    fn parse_json_line(line: &str, trust_cloudflare_header: bool) -> Option<SecurityEvent> {
++    fn parse_json_line(line: &str, config: &HttpLogConfig) -> Option<SecurityEvent> {
+         let v: serde_json::Value = serde_json::from_str(line).ok()?;
+-        let cf_ip = if trust_cloudflare_header {
+-            extract_str(&v, &["cf_connecting_ip", "CF-Connecting-IP"])
+-                .or_else(|| {
+-                    v.get("request")
+-                        .and_then(|r| r.get("headers"))
+-                        .and_then(|h| extract_header_ci(h, "cf-connecting-ip"))
+-                })
+-                .and_then(|s| parse_ip_str(&s))
+-        } else {
+-            None
+-        };
+-
+         let remote_ip = extract_str(&v, &["remote_ip", "client_ip", "remote_addr"])
+             .or_else(|| {
+                 v.get("request")
+@@ -77,7 +69,22 @@
+             })
+             .and_then(|s| parse_ip_str(&s));
+ 
+-        let client_ip = cf_ip.or(remote_ip);
++        let client_ip = if config.trust_cloudflare_header {
++            let headers = ProxyHeaders {
++                single: extract_str(&v, &["cf_connecting_ip", "CF-Connecting-IP"])
++                    .or_else(|| {
++                        v.get("request")
++                            .and_then(|r| r.get("headers"))
++                            .and_then(|h| extract_header_ci(h, "cf-connecting-ip"))
++                    })
++                    .into_iter()
++                    .collect(),
++                forwarded_for: None,
++            };
++            resolve_client_ip(remote_ip, &headers, &config.trusted_proxies)
++        } else {
++            remote_ip
++        };
+ 
+         let method = extract_str(&v, &["method"])
+             .or_else(|| v.get("request").and_then(|r| extract_str(r, &["method"])));
+@@ -177,14 +184,6 @@
+     None
+ }
+ 
+-pub(crate) fn parse_ip_str(raw: &str) -> Option<IpAddr> {
+-    let first = raw.split(',').next()?.trim();
+-    if let Ok(ip) = first.parse::<IpAddr>() {
+-        return Some(ip);
+-    }
+-    first.parse::<std::net::SocketAddr>().ok().map(|sa| sa.ip())
+-}
+-
+ #[async_trait]
+ impl Collector for HttpLogCollector {
+     fn name(&self) -> &str {
+@@ -192,15 +191,16 @@
+     }
+ 
+     async fn run(&self, tx: mpsc::Sender<SecurityEvent>) -> PortResult<()> {
+-        let trust_cf = self.config.trust_cloudflare_header;
++        let config = self.config.clone();
+         tail_lines(
+             &self.config.path,
+             self.config.start_at_end,
+             Duration::from_millis(self.config.poll_interval_ms),
+             move |line| {
+                 let tx = tx.clone();
++                let config = config.clone();
+                 Box::pin(async move {
+-                    if let Some(ev) = Self::parse_line(&line, trust_cf) {
++                    if let Some(ev) = Self::parse_line(&line, &config) {
+                         if tx.send(ev).await.is_err() {
+                             warn!("event channel closed, stopping http_log collector");
+                             return false;
+@@ -217,12 +217,22 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use std::net::Ipv4Addr;
++    use std::net::{IpAddr, Ipv4Addr};
+ 
++    fn config(trust_cloudflare_header: bool) -> HttpLogConfig {
++        HttpLogConfig {
++            path: PathBuf::from("unused.log"),
++            trust_cloudflare_header,
++            trusted_proxies: default_trusted_proxies(),
++            start_at_end: true,
++            poll_interval_ms: 250,
++        }
++    }
++
+     #[test]
+     fn parses_json_log_preferring_cf_connecting_ip() {
+         let line = r#"{"remote_ip":"127.0.0.1","cf_connecting_ip":"198.51.100.24","method":"GET","uri":"/api/admin","status":403,"user_agent":"AgentProbe/1.0"}"#;
+-        let ev = HttpLogCollector::parse_line(line, true).unwrap();
++        let ev = HttpLogCollector::parse_line(line, &config(true)).unwrap();
+         assert_eq!(ev.client_ip, Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 24))));
+         assert_eq!(ev.method.as_deref(), Some("GET"));
+         assert_eq!(ev.path.as_deref(), Some("/api/admin"));
+@@ -233,14 +243,25 @@
+     #[test]
+     fn ignores_cf_header_when_untrusted() {
+         let line = r#"{"remote_ip":"127.0.0.1","cf_connecting_ip":"198.51.100.24","method":"GET","uri":"/","status":200}"#;
+-        let ev = HttpLogCollector::parse_line(line, false).unwrap();
++        let ev = HttpLogCollector::parse_line(line, &config(false)).unwrap();
+         assert_eq!(ev.client_ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+     }
+ 
+     #[test]
++    fn ignores_forged_cf_header_from_direct_peer() {
++        for forged in ["198.51.100.200", "127.0.0.1"] {
++            let line = format!(
++                r#"{{"remote_ip":"203.0.113.42","cf_connecting_ip":"{forged}","method":"GET","uri":"/.env","status":404}}"#
++            );
++            let ev = HttpLogCollector::parse_line(&line, &config(true)).unwrap();
++            assert_eq!(ev.client_ip, Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))));
++        }
++    }
++
++    #[test]
+     fn parses_clf_log_line() {
+         let line = r#"203.0.113.5 - - [23/Nov/2026:13:20:00 +0000] "POST /login HTTP/1.1" 401 512 "-" "Mozilla/5.0""#;
+-        let ev = HttpLogCollector::parse_line(line, true).unwrap();
++        let ev = HttpLogCollector::parse_line(line, &config(true)).unwrap();
+         assert_eq!(ev.client_ip, Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))));
+         assert_eq!(ev.method.as_deref(), Some("POST"));
+         assert_eq!(ev.path.as_deref(), Some("/login"));
+diff --color -ruN a/crates/dd-collectors/src/lib.rs b/crates/dd-collectors/src/lib.rs
+--- a/crates/dd-collectors/src/lib.rs	2026-12-25 14:37:28
++++ b/crates/dd-collectors/src/lib.rs	2026-12-25 15:44:31
+@@ -1,5 +1,6 @@
+ #![forbid(unsafe_code)]
+ 
++mod client_ip;
+ pub mod fim;
+ pub mod honeypot;
+ pub mod host_docker;
+@@ -8,6 +9,7 @@
+ mod tailer;
+ pub mod wazuh;
+ 
++pub use client_ip::default_trusted_proxies;
+ pub use fim::{FimCollector, FimConfig};
+ pub use honeypot::{HoneypotCollector, HoneypotConfig};
+ pub use host_docker::{DockerEventsCollector, DockerEventsConfig};
+diff --color -ruN a/crates/dd-collectors/src/ssh_log.rs b/crates/dd-collectors/src/ssh_log.rs
+--- a/crates/dd-collectors/src/ssh_log.rs	2026-11-23 13:34:15
++++ b/crates/dd-collectors/src/ssh_log.rs	2026-12-25 15:44:54
+@@ -1,4 +1,4 @@
+-use crate::http_log::parse_ip_str;
++use crate::client_ip::parse_ip_str;
+ use crate::tailer::tail_lines;
+ use async_trait::async_trait;
+ use dd_domain::ports::{Collector, PortResult};
+diff --color -ruN a/crates/dd-collectors/src/wazuh.rs b/crates/dd-collectors/src/wazuh.rs
+--- a/crates/dd-collectors/src/wazuh.rs	2026-12-25 14:39:34
++++ b/crates/dd-collectors/src/wazuh.rs	2026-12-25 15:44:54
+@@ -1,9 +1,10 @@
+-use crate::http_log::parse_ip_str;
++use crate::client_ip::{default_trusted_proxies, parse_ip_str, resolve_client_ip, ProxyHeaders};
+ use crate::tailer::tail_lines;
+ use async_trait::async_trait;
+ use chrono::{DateTime, Duration as ChronoDuration, Utc};
+ use dd_domain::ports::{Collector, PortResult};
+ use dd_domain::{SecurityEvent, Severity, Surface};
++use ipnet::IpNet;
+ use regex::Regex;
+ use serde::Deserialize;
+ use serde_json::Value;
+@@ -22,6 +23,9 @@
+     pub path: PathBuf,
+     #[serde(default = "default_true")]
+     pub trust_cloudflare_header: bool,
++    /// Peers allowed to convey the client address in proxy headers.
++    #[serde(default = "default_trusted_proxies")]
++    pub trusted_proxies: Vec<IpNet>,
+     #[serde(default = "default_true")]
+     pub start_at_end: bool,
+     #[serde(default = "default_poll_ms")]
+@@ -41,6 +45,7 @@
+         Self {
+             path: default_wazuh_path(),
+             trust_cloudflare_header: true,
++            trusted_proxies: default_trusted_proxies(),
+             start_at_end: true,
+             poll_interval_ms: default_poll_ms(),
+             min_rule_level: default_min_rule_level(),
+@@ -85,11 +90,6 @@
+     ]
+ }
+ 
+-static RE_CF_HEADER_IN_LOG: LazyLock<Regex> = LazyLock::new(|| {
+-    Regex::new(r#"(?i)\b(?:cf-connecting-ip|x-forwarded-for)\s*[:=]\s*"?([0-9a-fA-F:.,\s]+)"?"#)
+-        .expect("valid cf header regex")
+-});
+-
+ static RE_AUTH_FAILURE_DESC: LazyLock<Regex> = LazyLock::new(|| {
+     Regex::new(r"(?i)(failed password|authentication failed|authentication error|invalid user|non-existent user|brute force|bad password|preauth)")
+         .expect("valid auth failure regex")
+@@ -290,13 +290,13 @@
+         let data = v.get("data");
+         let syscheck = v.get("syscheck");
+ 
+-        let client_ip = extract_real_client_ip(
+-            &v,
+-            data,
+-            full_log_json.as_ref(),
+-            &full_log,
+-            config.trust_cloudflare_header,
+-        );
++        let peer_ip = extract_peer_ip(&v, data, full_log_json.as_ref(), &full_log);
++        let client_ip = if config.trust_cloudflare_header {
++            let headers = collect_proxy_headers(data, full_log_json.as_ref());
++            resolve_client_ip(peer_ip, &headers, &config.trusted_proxies)
++        } else {
++            peer_ip
++        };
+ 
+         let (mut path, mut method, mut status_code, user_agent) =
+             extract_http_fields(data, full_log_json.as_ref(), &full_log);
+@@ -491,66 +491,44 @@
+     None
+ }
+ 
+-fn parse_clean_ip(raw: &str) -> Option<IpAddr> {
+-    let first = raw.split(',').next()?.trim().trim_matches('"');
+-    let unbracketed = first
+-        .strip_prefix('[')
+-        .and_then(|s| s.strip_suffix(']'))
+-        .unwrap_or(first);
+-    parse_ip_str(unbracketed)
++/// Collects proxy headers from structured fields. `full_log` free text is deliberately excluded: it
++/// embeds attacker-controlled values such as the User-Agent.
++fn collect_proxy_headers(data: Option<&Value>, full_log_json: Option<&Value>) -> ProxyHeaders {
++    let nested = data.and_then(|d| d.get("request")).and_then(|r| r.get("headers"));
++    let mut headers = ProxyHeaders::default();
++    for (keys, name) in [
++        (
++            &["cf_connecting_ip", "CF-Connecting-IP", "cf-connecting-ip"][..],
++            "cf-connecting-ip",
++        ),
++        (&["true_client_ip"][..], "true-client-ip"),
++        (&["x_real_ip"][..], "x-real-ip"),
++    ] {
++        headers.single.extend(
++            [
++                data.and_then(|d| extract_str(d, keys)),
++                nested.and_then(|h| extract_header_ci(h, name)),
++                full_log_json.and_then(|j| extract_str(j, keys)),
++            ]
++            .into_iter()
++            .flatten(),
++        );
++    }
++    let xff_keys = ["x_forwarded_for", "X-Forwarded-For"];
++    headers.forwarded_for = data
++        .and_then(|d| extract_str(d, &xff_keys))
++        .or_else(|| nested.and_then(|h| extract_header_ci(h, "x-forwarded-for")))
++        .or_else(|| full_log_json.and_then(|j| extract_str(j, &xff_keys)));
++    headers
+ }
+ 
+-fn extract_real_client_ip(
++/// Address of the directly connected peer as reported by Wazuh or by the embedded log.
++fn extract_peer_ip(
+     root: &Value,
+     data: Option<&Value>,
+     full_log_json: Option<&Value>,
+     full_log: &str,
+-    trust_cf: bool,
+ ) -> Option<IpAddr> {
+-    if trust_cf {
+-        let cf_candidates = [
+-            "cf_connecting_ip",
+-            "CF-Connecting-IP",
+-            "cf-connecting-ip",
+-            "true_client_ip",
+-            "x_real_ip",
+-            "x_forwarded_for",
+-            "X-Forwarded-For",
+-        ];
+-        if let Some(ip) = data
+-            .and_then(|d| extract_str(d, &cf_candidates))
+-            .and_then(|s| parse_clean_ip(&s))
+-        {
+-            return Some(ip);
+-        }
+-        if let Some(ip) = data
+-            .and_then(|d| d.get("request"))
+-            .and_then(|r| r.get("headers"))
+-            .and_then(|h| {
+-                extract_header_ci(h, "cf-connecting-ip")
+-                    .or_else(|| extract_header_ci(h, "true-client-ip"))
+-                    .or_else(|| extract_header_ci(h, "x-real-ip"))
+-                    .or_else(|| extract_header_ci(h, "x-forwarded-for"))
+-            })
+-            .and_then(|s| parse_clean_ip(&s))
+-        {
+-            return Some(ip);
+-        }
+-        if let Some(ip) = full_log_json
+-            .and_then(|j| extract_str(j, &cf_candidates))
+-            .and_then(|s| parse_clean_ip(&s))
+-        {
+-            return Some(ip);
+-        }
+-        if let Some(ip) = RE_CF_HEADER_IN_LOG
+-            .captures(full_log)
+-            .and_then(|c| c.get(1))
+-            .and_then(|m| parse_clean_ip(m.as_str()))
+-        {
+-            return Some(ip);
+-        }
+-    }
+-
+     let direct_keys = [
+         "srcip",
+         "src_ip",
+@@ -561,7 +539,7 @@
+     ];
+     if let Some(ip) = data
+         .and_then(|d| extract_str(d, &direct_keys))
+-        .and_then(|s| parse_clean_ip(&s))
++        .and_then(|s| parse_ip_str(&s))
+     {
+         return Some(ip);
+     }
+@@ -569,24 +547,24 @@
+         .and_then(|d| d.get("win"))
+         .and_then(|w| w.get("eventdata"))
+         .and_then(|ed| extract_str(ed, &["ipAddress", "srcip"]))
+-        .and_then(|s| parse_clean_ip(&s))
++        .and_then(|s| parse_ip_str(&s))
+     {
+         return Some(ip);
+     }
+     // Intentionally never inspect `root["agent"]["ip"]` (victim node IP, not attacker IP).
+-    if let Some(ip) = extract_str(root, &["srcip", "client_ip"]).and_then(|s| parse_clean_ip(&s)) {
++    if let Some(ip) = extract_str(root, &["srcip", "client_ip"]).and_then(|s| parse_ip_str(&s)) {
+         return Some(ip);
+     }
+     if let Some(ip) = full_log_json
+         .and_then(|j| extract_str(j, &direct_keys))
+-        .and_then(|s| parse_clean_ip(&s))
++        .and_then(|s| parse_ip_str(&s))
+     {
+         return Some(ip);
+     }
+     if let Some(ip) = RE_CLF_FALLBACK
+         .captures(full_log)
+         .and_then(|c| c.get(1))
+-        .and_then(|m| parse_clean_ip(m.as_str()))
++        .and_then(|m| parse_ip_str(m.as_str()))
+     {
+         return Some(ip);
+     }
+@@ -805,6 +783,46 @@
+             ev.metadata.get("wazuh_mitre_ids").map(String::as_str),
+             Some("T1595.002")
+         );
++    }
++
++    fn client_ip_of(alert: Value) -> Option<String> {
++        WazuhAlertsCollector::parse_line(&alert.to_string(), &WazuhAlertsConfig::default())
++            .unwrap()
++            .client_ip
++            .map(|ip| ip.to_string())
++    }
++
++    #[test]
++    fn proxy_headers_inside_free_text_never_override_srcip() {
++        // Default nginx decoder: only `srcip` is structured, the User-Agent stays in full_log.
++        for forged in ["198.51.100.200", "127.0.0.1"] {
++            for header in ["cf-connecting-ip", "X-Forwarded-For"] {
++                let alert = serde_json::json!({
++                    "rule": {"level": 5, "id": "31101", "groups": ["web", "accesslog"]},
++                    "decoder": {"name": "web-accesslog"},
++                    "data": {"srcip": "203.0.113.42", "protocol": "GET", "url": "/.env", "id": "404"},
++                    "full_log": format!(
++                        "203.0.113.42 - - [25/Dec/2026:16:00:00 +0000] \"GET /.env HTTP/1.1\" 404 9 \"-\" \"{header}: {forged}\""
++                    ),
++                });
++                assert_eq!(client_ip_of(alert).as_deref(), Some("203.0.113.42"));
++            }
++        }
++    }
++
++    #[test]
++    fn structured_proxy_headers_require_a_trusted_peer() {
++        let alert = |peer: &str| {
++            serde_json::json!({
++                "rule": {"level": 10, "id": "100501", "groups": ["web"]},
++                "data": {"remote_ip": peer, "cf_connecting_ip": "198.51.100.77", "uri": "/.env"},
++            })
++        };
++        // Direct connection to the origin: the header is attacker input.
++        assert_eq!(client_ip_of(alert("203.0.113.42")).as_deref(), Some("203.0.113.42"));
++        // Docker/cloudflared and the Cloudflare edge are trusted to set it.
++        assert_eq!(client_ip_of(alert("172.18.0.2")).as_deref(), Some("198.51.100.77"));
++        assert_eq!(client_ip_of(alert("162.158.10.1")).as_deref(), Some("198.51.100.77"));
+     }
+ 
+     #[test]
+diff --color -ruN a/crates/dd-dispatcher/src/dispatcher.rs b/crates/dd-dispatcher/src/dispatcher.rs
+--- a/crates/dd-dispatcher/src/dispatcher.rs	2026-11-23 13:47:44
++++ b/crates/dd-dispatcher/src/dispatcher.rs	2026-12-25 16:02:06
+@@ -2,13 +2,13 @@
+ use crate::manifest::{AgentManifest, RunnerKind};
+ use crate::runners::{CliAgentRunner, LlmApiRunner, LlmRunResult};
+ use chrono::{Duration, Utc};
+-use dd_broker::BrokerEngine;
++use dd_broker::{BrokerEngine, ToolCallOutcome};
+ use dd_domain::ports::{AuditEntry, NotificationActionButton, NotificationMessage, Notifier};
+-use dd_domain::{IncidentState, Severity};
++use dd_domain::{IncidentState, Severity, Surface};
+ use serde_json::json;
+ use std::collections::{HashMap, HashSet};
+ use std::sync::{Arc, Mutex};
+-use tokio::sync::{mpsc, Semaphore};
++use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
+ use tracing::{info, warn};
+ use uuid::Uuid;
+ 
+@@ -33,6 +33,7 @@
+     active_incidents: Mutex<HashSet<Uuid>>,
+     budget_guard: BudgetGuard,
+     circuit_breaker: CircuitBreaker,
++    fallback_lock: AsyncMutex<()>,
+ }
+ 
+ impl AgentDispatcher {
+@@ -54,6 +55,7 @@
+             active_incidents: Mutex::new(HashSet::new()),
+             budget_guard,
+             circuit_breaker: CircuitBreaker::new(3, 120),
++            fallback_lock: AsyncMutex::new(()),
+         })
+     }
+ 
+@@ -158,16 +160,25 @@
+ 
+             if confidence < u64::from(manifest.escalation_confidence_threshold) {
+                 if let Some(esc_manifest) = self.manifests.get(esc_id) {
+-                    if let Ok(esc_res) = self.invoke_single(esc_manifest, incident_id).await {
+-                        escalated_to = Some(esc_id.to_string());
+-                        run_res
+-                            .executed_mitigations
+-                            .extend(esc_res.executed_mitigations);
+-                        run_res.awaiting_approval |= esc_res.awaiting_approval;
+-                        run_res.observed_only |= esc_res.observed_only;
+-                        if esc_res.verdict.is_some() {
+-                            run_res.verdict = esc_res.verdict;
++                    match self.invoke_single(esc_manifest, incident_id).await {
++                        Ok(esc_res) => {
++                            escalated_to = Some(esc_id.to_string());
++                            run_res
++                                .executed_mitigations
++                                .extend(esc_res.executed_mitigations);
++                            run_res.awaiting_approval |= esc_res.awaiting_approval;
++                            run_res.observed_only |= esc_res.observed_only;
++                            if esc_res.verdict.is_some() {
++                                run_res.verdict = esc_res.verdict;
++                            }
+                         }
++                        // The first agent deferred the decision and the second cannot take it.
++                        Err(err) if run_res.executed_mitigations.is_empty() => {
++                            return self.degrade_gracefully(incident_id, esc_id, &err).await;
++                        }
++                        Err(err) => {
++                            warn!(incident_id = %incident_id, agent = esc_id, error = %err, "escalation failed");
++                        }
+                     }
+                 }
+             }
+@@ -232,18 +243,13 @@
+         manifest: &AgentManifest,
+         incident_id: Uuid,
+     ) -> Result<LlmRunResult, String> {
+-        let mut incident = self
++        let incident = self
+             .broker
+             .store
+-            .get_incident(incident_id)
++            .transition_incident(incident_id, IncidentState::AgentRunning)
+             .await?
+             .ok_or_else(|| format!("incident {incident_id} not found"))?;
+ 
+-        if incident.state.can_transition_to(IncidentState::AgentRunning) {
+-            let _ = incident.transition(IncidentState::AgentRunning);
+-            let _ = self.broker.store.upsert_incident(&incident).await;
+-        }
+-
+         let max_ttl = manifest
+             .max_ttl_secs
+             .min(self.broker.policy.config().max_ban_ttl_secs);
+@@ -252,6 +258,7 @@
+         let (secret, _) = self.broker.tokens.issue(
+             incident_id,
+             manifest.allowed_tools.clone(),
++            incident.client_ip.into_iter().collect(),
+             manifest.max_actions,
+             max_ttl,
+             valid_for,
+@@ -294,12 +301,103 @@
+         Ok(run_res)
+     }
+ 
++    /// Reversible, short-lived containment for high-severity incidents when no agent can decide.
++    ///
++    /// It holds a single-use token bound to the incident source and goes through the same broker
++    /// path as an agent, so the allowlist, autonomy mode and audit log apply unchanged. Returns the
++    /// executed mitigation, if any, and a note for the owner.
++    async fn contain_without_agent(&self, incident_id: Uuid) -> (Option<(Uuid, String)>, String) {
++        // Two incidents from one IP may degrade at once: apply a single containment.
++        let _guard = self.fallback_lock.lock().await;
++        let store = &self.broker.store;
++        let policy = self.broker.policy.config();
++        let ttl_secs = policy
++            .fallback_containment_ttl_secs
++            .min(policy.max_ban_ttl_secs);
++        let skip = |why: &str| (None, format!("Sin contención automática: {why}."));
++
++        if ttl_secs == 0 {
++            return skip("desactivada en las políticas");
++        }
++        let incident = match store.get_incident(incident_id).await {
++            Ok(Some(incident)) => incident,
++            Ok(None) => return skip("el incidente no existe"),
++            Err(e) => return skip(&format!("no se pudo leer el incidente ({e})")),
++        };
++        if incident.severity < Severity::High {
++            return skip("la severidad es menor que alta");
++        }
++        let Some(ip) = incident.client_ip else {
++            return skip("el incidente no tiene IP de origen");
++        };
++        if !matches!(
++            incident.state,
++            IncidentState::Detected | IncidentState::Coalescing | IncidentState::AgentRunning
++        ) {
++            return skip(&format!("el incidente está en estado {}", incident.state));
++        }
++        match store.list_active_mitigations(1000).await {
++            Ok(active) if active.iter().any(|m| m.target == ip.to_string()) => {
++                return skip(&format!("{ip} ya tiene una mitigación activa"));
++            }
++            Ok(_) => {}
++            Err(e) => return skip(&format!("no se pudieron leer las mitigaciones ({e})")),
++        }
++
++        let tool = fallback_tool(incident.surface, &self.broker.default_edge_actuator);
++        let secret = match self.broker.tokens.issue(
++            incident_id,
++            vec![tool.to_string()],
++            vec![ip],
++            1,
++            ttl_secs,
++            Duration::seconds(30),
++        ) {
++            Ok((secret, _)) => secret,
++            Err(e) => return skip(&e),
++        };
++        let outcome = self
++            .broker
++            .call_tool(
++                &secret,
++                tool,
++                json!({
++                    "ip": ip.to_string(),
++                    "ttl_secs": ttl_secs,
++                    "reason": format!("deterministic fallback for rule {}", incident.rule_id),
++                }),
++            )
++            .await;
++        self.broker.tokens.revoke(&secret);
++
++        match outcome {
++            Ok(ToolCallOutcome::Executed {
++                mitigation_id,
++                actuator,
++                ..
++            }) => (
++                Some((mitigation_id, actuator)),
++                format!("Contención determinista: {tool} sobre {ip} por {ttl_secs} s."),
++            ),
++            Ok(ToolCallOutcome::Observed { reason } | ToolCallOutcome::AwaitingApproval { reason }) => {
++                skip(&reason)
++            }
++            Ok(ToolCallOutcome::Data { .. }) => skip("respuesta inesperada del broker"),
++            Err(e) => {
++                warn!(incident_id = %incident_id, tool, error = %e, "deterministic containment failed");
++                skip(&e)
++            }
++        }
++    }
++
+     async fn degrade_gracefully(
+         &self,
+         incident_id: Uuid,
+         agent_id: &str,
+         reason: &str,
+     ) -> Result<DispatchReport, String> {
++        let (mitigation, containment) = self.contain_without_agent(incident_id).await;
++
+         let _ = self
+             .broker
+             .store
+@@ -309,10 +407,30 @@
+                 incident_id: Some(incident_id),
+                 actor: "dispatcher".into(),
+                 event: "dispatcher_degraded".into(),
+-                details_json: json!({ "agent": agent_id, "reason": reason }).to_string(),
++                details_json: json!({
++                    "agent": agent_id,
++                    "reason": reason,
++                    "containment": containment,
++                    "mitigation_id": mitigation.as_ref().map(|(id, _)| id),
++                })
++                .to_string(),
+             })
+             .await;
+ 
++        let mut buttons = vec![NotificationActionButton {
++            label: "Ver Dossier".into(),
++            callback_data: format!("dossier:{incident_id}"),
++        }];
++        if let Some((mit_id, _)) = &mitigation {
++            buttons.insert(
++                0,
++                NotificationActionButton {
++                    label: "Revertir".into(),
++                    callback_data: format!("revert:{mit_id}"),
++                },
++            );
++        }
++
+         let _ = self
+             .notifier
+             .notify(&NotificationMessage {
+@@ -320,12 +438,9 @@
+                 severity: Severity::Medium,
+                 title: format!("Degradación determinista (agente '{agent_id}')"),
+                 body: format!(
+-                    "Incidente: {incident_id}\nMotivo: {reason}\nSentinel continúa operando en modo determinista."
++                    "Incidente: {incident_id}\nMotivo: {reason}\n{containment}\nSentinel continúa operando en modo determinista."
+                 ),
+-                buttons: vec![NotificationActionButton {
+-                    label: "Ver Dossier".into(),
+-                    callback_data: format!("dossier:{incident_id}"),
+-                }],
++                buttons,
+             })
+             .await;
+ 
+@@ -333,10 +448,307 @@
+             incident_id,
+             agent_id: agent_id.to_string(),
+             escalated_to: None,
+-            executed_mitigations: Vec::new(),
++            observed_only: mitigation.is_none(),
++            executed_mitigations: mitigation.into_iter().collect(),
+             awaiting_approval: false,
+-            observed_only: true,
+             degraded: true,
+         })
++    }
++}
++
++/// A challenge only makes sense for web traffic behind an edge that can serve it; anything else
++/// (SSH, or nftables as the edge) needs a packet-level block.
++fn fallback_tool(surface: Surface, edge_actuator: &str) -> &'static str {
++    if surface == Surface::Http && edge_actuator != "nftables" {
++        "challenge_ip"
++    } else {
++        "temp_ban_ip"
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::manifest::LlmProvider;
++    use async_trait::async_trait;
++    use dd_broker::{KnowledgeBase, MockActuator, TokenStore};
++    use dd_domain::ports::{Actuator, PortResult, StateStore};
++    use dd_domain::{
++        ActionCommand, AutonomyMode, Incident, PolicyConfig, PolicyEngine, SecurityEvent,
++    };
++    use dd_storage::SqliteStore;
++
++    const ATTACKER: &str = "203.0.113.42";
++
++    #[derive(Default)]
++    struct CaptureNotifier(Mutex<Vec<NotificationMessage>>);
++
++    #[async_trait]
++    impl Notifier for CaptureNotifier {
++        fn name(&self) -> &str {
++            "capture"
++        }
++
++        async fn notify(&self, message: &NotificationMessage) -> PortResult<()> {
++            self.0.lock().unwrap().push(message.clone());
++            Ok(())
++        }
++    }
++
++    struct Harness {
++        dispatcher: AgentDispatcher,
++        store: Arc<SqliteStore>,
++        mock: Arc<MockActuator>,
++        notifier: Arc<CaptureNotifier>,
++    }
++
++    impl Harness {
++        /// The agent endpoint refuses connections, as when the LLM provider is unreachable.
++        fn new(policy: PolicyConfig) -> Self {
++            Self::with_agents(policy, |manifest| vec![manifest])
++        }
++
++        fn with_agents(
++            policy: PolicyConfig,
++            agents: impl FnOnce(AgentManifest) -> Vec<AgentManifest>,
++        ) -> Self {
++            let store = Arc::new(SqliteStore::open_in_memory().unwrap());
++            let mock = Arc::new(MockActuator::new());
++            let notifier = Arc::new(CaptureNotifier::default());
++            let actuators: HashMap<String, Arc<dyn Actuator>> =
++                HashMap::from([("mock".to_string(), mock.clone() as Arc<dyn Actuator>)]);
++            let broker = Arc::new(BrokerEngine::new(
++                store.clone(),
++                PolicyEngine::new(policy),
++                Arc::new(KnowledgeBase::default()),
++                Arc::new(TokenStore::new()),
++                actuators,
++                "mock",
++            ));
++            let manifest = AgentManifest {
++                id: "hunter".into(),
++                description: "test".into(),
++                runner: RunnerKind::LlmApi,
++                provider: LlmProvider::OpenAiCompatible,
++                model: "unreachable".into(),
++                fallback_model: None,
++                api_base_url: Some("http://127.0.0.1:1/v1".into()),
++                api_key_env: None,
++                cli_command: None,
++                timeout_secs: 5,
++                max_turns: 2,
++                max_actions: 2,
++                max_ttl_secs: 1800,
++                max_cost_usd: 0.05,
++                autonomy: None,
++                escalation_agent: None,
++                escalation_confidence_threshold: 70,
++                system_prompt: None,
++                allowed_tools: vec!["temp_ban_ip".into()],
++            };
++            let dispatcher = AgentDispatcher::new(
++                broker,
++                notifier.clone(),
++                agents(manifest).into_iter().map(|m| (m.id.clone(), m)).collect(),
++                "http://127.0.0.1:1/mcp",
++            )
++            .unwrap();
++            Self {
++                dispatcher,
++                store,
++                mock,
++                notifier,
++            }
++        }
++
++        async fn incident(&self, surface: Surface, severity: Severity, ip: Option<&str>) -> Uuid {
++            let mut ev = SecurityEvent::new(surface, "test", severity, "test_event", "evidence");
++            ev.client_ip = ip.map(|ip| ip.parse().unwrap());
++            let inc = Incident::from_event("test_rule", severity, "test", &ev);
++            self.store.insert_incident(&inc).await.unwrap();
++            inc.id
++        }
++
++        fn executed(&self) -> Vec<ActionCommand> {
++            let executed = self.mock.executed.lock().unwrap();
++            executed.iter().map(|(cmd, _)| cmd.clone()).collect()
++        }
++    }
++
++    fn guarded() -> PolicyConfig {
++        PolicyConfig {
++            mode: AutonomyMode::Guarded,
++            ..Default::default()
++        }
++    }
++
++    fn without_budget() -> PolicyConfig {
++        PolicyConfig {
++            hourly_budget_usd: 0.0,
++            ..guarded()
++        }
++    }
++
++    #[tokio::test]
++    async fn exhausted_budget_still_contains_high_severity_incident() {
++        let h = Harness::new(without_budget());
++        let id = h.incident(Surface::Http, Severity::High, Some(ATTACKER)).await;
++
++        let report = h.dispatcher.dispatch(id, "hunter").await.unwrap();
++
++        assert!(report.degraded && !report.observed_only);
++        assert_eq!(report.executed_mitigations.len(), 1);
++        let executed = h.executed();
++        assert_eq!(executed.len(), 1);
++        assert_eq!(executed[0].tool_name(), "challenge_ip");
++        assert_eq!(executed[0].target_ip(), Some(ATTACKER.parse().unwrap()));
++        assert_eq!(executed[0].ttl_secs(), Some(900));
++        assert_eq!(
++            h.store.get_incident(id).await.unwrap().unwrap().state,
++            IncidentState::Mitigated
++        );
++
++        let audits = h.store.list_audit_entries(10).await.unwrap();
++        for event in ["action_executed", "dispatcher_degraded"] {
++            assert!(audits.iter().any(|a| a.event == event), "missing audit {event}");
++        }
++        let notes = h.notifier.0.lock().unwrap();
++        let revert = format!("revert:{}", report.executed_mitigations[0].0);
++        assert!(notes[0].buttons.iter().any(|b| b.callback_data == revert));
++        assert!(notes[0].body.contains("hourly budget exceeded"));
++    }
++
++    #[tokio::test]
++    async fn unreachable_llm_and_open_circuit_still_contain() {
++        let h = Harness::new(guarded());
++        for n in 1..=4 {
++            let ip = format!("203.0.113.{n}");
++            let id = h.incident(Surface::Http, Severity::High, Some(&ip)).await;
++            let report = h.dispatcher.dispatch(id, "hunter").await.unwrap();
++            assert!(report.degraded);
++            assert_eq!(report.executed_mitigations.len(), 1, "incident {n}");
++        }
++        let notes = h.notifier.0.lock().unwrap();
++        assert!(!notes[0].body.contains("circuit breaker open"));
++        assert!(notes[3].body.contains("circuit breaker open"));
++    }
++
++    #[tokio::test]
++    async fn failed_escalation_contains_when_the_first_agent_deferred() {
++        let app = axum::Router::new().route(
++            "/v1/chat/completions",
++            axum::routing::post(|| async {
++                axum::Json(json!({
++                    "choices": [{ "message": {
++                        "role": "assistant",
++                        "content": null,
++                        "tool_calls": [{
++                            "id": "v",
++                            "type": "function",
++                            "function": {
++                                "name": "submit_verdict",
++                                "arguments": "{\"threat_type\":\"unknown\",\"confidence_pct\":10,\"summary\":\"unsure\"}"
++                            }
++                        }]
++                    }}],
++                    "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
++                }))
++            }),
++        );
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = format!("http://{}/v1", listener.local_addr().unwrap());
++        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++
++        let h = Harness::with_agents(guarded(), |unreachable| {
++            let investigator = AgentManifest {
++                id: "investigator".into(),
++                ..unreachable.clone()
++            };
++            let hunter = AgentManifest {
++                api_base_url: Some(url),
++                escalation_agent: Some("investigator".into()),
++                allowed_tools: vec!["submit_verdict".into()],
++                ..unreachable
++            };
++            vec![hunter, investigator]
++        });
++        let id = h.incident(Surface::Http, Severity::High, Some(ATTACKER)).await;
++        let report = h.dispatcher.dispatch(id, "hunter").await.unwrap();
++        assert!(report.degraded);
++        assert_eq!(report.agent_id, "investigator");
++        assert_eq!(h.executed().len(), 1);
++        server.abort();
++    }
++
++    #[tokio::test]
++    async fn fallback_never_repeats_nor_overrides_previous_decisions() {
++        let h = Harness::new(without_budget());
++        let first = h.incident(Surface::Http, Severity::High, Some(ATTACKER)).await;
++        let second = h.incident(Surface::Http, Severity::High, Some(ATTACKER)).await;
++        let (a, b) = tokio::join!(
++            h.dispatcher.dispatch(first, "hunter"),
++            h.dispatcher.dispatch(second, "hunter")
++        );
++        let applied = [a.unwrap(), b.unwrap()]
++            .iter()
++            .map(|r| r.executed_mitigations.len())
++            .sum::<usize>();
++        assert_eq!(applied, 1);
++
++        for path in [
++            &[IncidentState::AgentRunning, IncidentState::AwaitingApproval][..],
++            &[IncidentState::Mitigated, IncidentState::RolledBack],
++            &[IncidentState::Closed],
++        ] {
++            let id = h.incident(Surface::Http, Severity::High, Some("203.0.113.77")).await;
++            for &state in path {
++                let stored = h.store.transition_incident(id, state).await.unwrap().unwrap();
++                assert_eq!(stored.state, state);
++            }
++            let report = h.dispatcher.dispatch(id, "hunter").await.unwrap();
++            assert!(report.executed_mitigations.is_empty(), "path {path:?}");
++        }
++        assert_eq!(h.executed().len(), 1);
++    }
++
++    #[tokio::test]
++    async fn fallback_respects_policy_severity_and_missing_source() {
++        let observe = PolicyConfig {
++            mode: AutonomyMode::Observe,
++            ..without_budget()
++        };
++        let disabled = PolicyConfig {
++            fallback_containment_ttl_secs: 0,
++            ..without_budget()
++        };
++        for (policy, severity, ip) in [
++            (without_budget(), Severity::Medium, Some(ATTACKER)),
++            (without_budget(), Severity::Critical, None),
++            (without_budget(), Severity::High, Some("192.168.1.10")),
++            (observe, Severity::High, Some(ATTACKER)),
++            (disabled, Severity::High, Some(ATTACKER)),
++        ] {
++            let label = format!("{:?} {severity:?} {ip:?}", policy.mode);
++            let h = Harness::new(policy);
++            let id = h.incident(Surface::Http, severity, ip).await;
++            let report = h.dispatcher.dispatch(id, "hunter").await.unwrap();
++            assert!(report.degraded && report.observed_only, "{label}");
++            assert!(h.executed().is_empty(), "{label}");
++        }
++    }
++
++    #[tokio::test]
++    async fn fallback_bans_when_a_web_challenge_cannot_apply() {
++        let h = Harness::new(PolicyConfig {
++            max_ban_ttl_secs: 300,
++            ..without_budget()
++        });
++        let id = h.incident(Surface::Auth, Severity::High, Some(ATTACKER)).await;
++        h.dispatcher.dispatch(id, "hunter").await.unwrap();
++        assert_eq!(h.executed()[0].tool_name(), "temp_ban_ip");
++        assert_eq!(h.executed()[0].ttl_secs(), Some(300));
++
++        assert_eq!(fallback_tool(Surface::Http, "cloudflare"), "challenge_ip");
++        assert_eq!(fallback_tool(Surface::Http, "nftables"), "temp_ban_ip");
+     }
+ }
+diff --color -ruN a/crates/dd-dispatcher/src/runners/llm_api.rs b/crates/dd-dispatcher/src/runners/llm_api.rs
+--- a/crates/dd-dispatcher/src/runners/llm_api.rs	2026-11-23 13:47:41
++++ b/crates/dd-dispatcher/src/runners/llm_api.rs	2026-12-25 15:59:39
+@@ -5,6 +5,9 @@
+ use std::time::Duration;
+ use uuid::Uuid;
+ 
++/// Current Claude models always think, and thinking counts toward this limit.
++const ANTHROPIC_MAX_TOKENS: u32 = 4096;
++
+ #[derive(Debug, Clone, Default)]
+ pub struct LlmRunResult {
+     pub model_used: String,
+@@ -357,12 +360,11 @@
+                     &mut submitted_verdict,
+                 )
+                 .await;
+-                response_parts.push(json!({
+-                    "functionResponse": {
+-                        "name": name,
+-                        "response": outcome_json
+-                    }
+-                }));
++                let mut response = json!({ "name": name, "response": outcome_json });
++                if let Some(id) = fc.get("id") {
++                    response["id"] = id.clone();
++                }
++                response_parts.push(json!({ "functionResponse": response }));
+             }
+ 
+             contents.push(json!({
+@@ -419,7 +421,7 @@
+         for _turn in 0..max_turns {
+             let mut body = json!({
+                 "model": manifest.model,
+-                "max_tokens": 1024,
++                "max_tokens": ANTHROPIC_MAX_TOKENS,
+                 "system": system_prompt,
+                 "messages": messages,
+             });
+@@ -451,6 +453,12 @@
+                 result.tokens_out += usage.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+             }
+ 
++            // A refused or truncated turn decides nothing, and a cut-off tool call must not run.
++            // Failing here lets the dispatcher apply the deterministic containment.
++            if let Some(reason @ ("refusal" | "max_tokens")) = resp_json["stop_reason"].as_str() {
++                return Err(format!("anthropic stopped without a decision: {reason}"));
++            }
++
+             let blocks = resp_json["content"]
+                 .as_array()
+                 .cloned()
+@@ -604,7 +612,194 @@
+     use std::sync::{Arc, Mutex};
+     use tokio::net::TcpListener;
+ 
++    struct Fixture {
++        manifest: AgentManifest,
++        incident: Incident,
++        broker: BrokerEngine,
++        secret: String,
++        mock: Arc<MockActuator>,
++    }
++
++    impl Fixture {
++        async fn run(&self) -> Result<LlmRunResult, String> {
++            LlmApiRunner::new()
++                .unwrap()
++                .run(&self.manifest, &self.incident, &self.broker, &self.secret)
++                .await
++        }
++    }
++
++    async fn fixture(provider: LlmProvider, base_url: String) -> Fixture {
++        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
++        let mock = Arc::new(MockActuator::new());
++        let mut actuators: HashMap<String, Arc<dyn Actuator>> = HashMap::new();
++        actuators.insert("mock".into(), mock.clone());
++
++        let kb = Arc::new(KnowledgeBase::from_playbooks(vec![Playbook {
++            slug: "ai-recon".into(),
++            title: "AI Recon".into(),
++            content: "Ban when canary hit".into(),
++        }]));
++        let tokens = Arc::new(TokenStore::new());
++        let policy = PolicyEngine::new(PolicyConfig {
++            mode: AutonomyMode::Guarded,
++            ..Default::default()
++        });
++        let broker = BrokerEngine::new(store.clone(), policy, kb, tokens.clone(), actuators, "mock");
++
++        let mut ev = SecurityEvent::new(Surface::Http, "honeypot", Severity::High, "canary_hit", "hit /.env");
++        ev.client_ip = Some("203.0.113.42".parse().unwrap());
++        let inc = Incident::from_event("canary_hit", Severity::High, "Canary /.env hit", &ev);
++        store.insert_incident(&inc).await.unwrap();
++
++        let (secret, _) = tokens
++            .issue(
++                inc.id,
++                vec![
++                    "search_defense_playbook".into(),
++                    "temp_ban_ip".into(),
++                    "submit_verdict".into(),
++                ],
++                inc.client_ip.into_iter().collect(),
++                4,
++                1800,
++                chrono::Duration::seconds(60),
++            )
++            .unwrap();
++
++        let manifest = AgentManifest {
++            id: "web-agent-hunter".into(),
++            description: "test".into(),
++            runner: crate::manifest::RunnerKind::LlmApi,
++            provider,
++            model: "mock-model".into(),
++            fallback_model: None,
++            api_base_url: Some(base_url),
++            // Always set by cargo for tests, so no process-wide environment change is needed.
++            api_key_env: Some("CARGO_PKG_NAME".into()),
++            cli_command: None,
++            timeout_secs: 15,
++            max_turns: 4,
++            max_actions: 4,
++            max_ttl_secs: 1800,
++            max_cost_usd: 0.05,
++            autonomy: None,
++            escalation_agent: None,
++            escalation_confidence_threshold: 70,
++            system_prompt: None,
++            allowed_tools: vec![
++                "search_defense_playbook".into(),
++                "temp_ban_ip".into(),
++                "submit_verdict".into(),
++            ],
++        };
++
++        Fixture { manifest, incident: inc, broker, secret, mock }
++    }
++
++    /// Serves `replies` in order at `path` and records every request body.
++    async fn scripted_llm(path: &str, replies: Vec<Value>) -> (String, Arc<Mutex<Vec<Value>>>) {
++        let requests = Arc::new(Mutex::new(Vec::new()));
++        let seen = requests.clone();
++        let app = Router::new().route(
++            path,
++            post(move |Json(body): Json<Value>| {
++                let mut seen = seen.lock().unwrap();
++                let reply = replies[seen.len()].clone();
++                seen.push(body);
++                async move { Json(reply) }
++            }),
++        );
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let base_url = format!("http://{}", listener.local_addr().unwrap());
++        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++        (base_url, requests)
++    }
++
++    fn anthropic_ban(stop_reason: &str) -> Value {
++        json!({
++            "stop_reason": stop_reason,
++            "content": [
++                { "type": "thinking", "thinking": "", "signature": "sig-1" },
++                { "type": "tool_use", "id": "toolu_1", "name": "temp_ban_ip",
++                  "input": { "ip": "203.0.113.42", "ttl_secs": 600, "reason": "canary hit" } }
++            ],
++            "usage": { "input_tokens": 120, "output_tokens": 40 }
++        })
++    }
++
+     #[tokio::test]
++    async fn anthropic_request_fits_models_that_always_think() {
++        let verdict = json!({
++            "stop_reason": "tool_use",
++            "content": [{ "type": "tool_use", "id": "toolu_2", "name": "submit_verdict",
++                "input": { "threat_type": "ai_recon", "confidence_pct": 95, "summary": "banned" } }],
++            "usage": { "input_tokens": 200, "output_tokens": 30 }
++        });
++        let (base_url, requests) =
++            scripted_llm("/v1/messages", vec![anthropic_ban("tool_use"), verdict]).await;
++        let fx = fixture(LlmProvider::Anthropic, base_url).await;
++        let res = fx.run().await.unwrap();
++
++        assert_eq!(res.verdict.unwrap()["confidence_pct"], 95);
++        assert_eq!(fx.mock.executed.lock().unwrap().len(), 1);
++
++        let requests = requests.lock().unwrap();
++        // Parameters that current Claude models reject with a 400.
++        for param in ["temperature", "top_p", "top_k", "tool_choice", "thinking"] {
++            assert!(requests[0].get(param).is_none(), "{param}");
++        }
++        assert_eq!(requests[0]["max_tokens"], ANTHROPIC_MAX_TOKENS);
++        // Thinking blocks must be sent back unchanged.
++        assert_eq!(
++            requests[1]["messages"][1]["content"],
++            anthropic_ban("tool_use")["content"]
++        );
++    }
++
++    #[tokio::test]
++    async fn anthropic_refusal_or_truncation_runs_no_tool_and_fails() {
++        for reason in ["refusal", "max_tokens"] {
++            let (base_url, _) = scripted_llm("/v1/messages", vec![anthropic_ban(reason)]).await;
++            let fx = fixture(LlmProvider::Anthropic, base_url).await;
++            let err = fx.run().await.unwrap_err();
++            assert!(err.contains(reason), "{err}");
++            assert!(fx.mock.executed.lock().unwrap().is_empty());
++        }
++    }
++
++    #[tokio::test]
++    async fn gemini_returns_call_id_and_thought_signature() {
++        let call = |id: &str, name: &str, args: Value| {
++            json!({ "candidates": [{ "content": { "role": "model", "parts": [
++                { "functionCall": { "id": id, "name": name, "args": args }, "thoughtSignature": "sig-1" }
++            ] } }] })
++        };
++        let first = call(
++            "fc-1",
++            "temp_ban_ip",
++            json!({ "ip": "203.0.113.42", "ttl_secs": 600, "reason": "canary hit" }),
++        );
++        let second = call(
++            "fc-2",
++            "submit_verdict",
++            json!({ "threat_type": "ai_recon", "confidence_pct": 95, "summary": "banned" }),
++        );
++        let (base_url, requests) = scripted_llm(
++            "/v1beta/models/mock-model:generateContent",
++            vec![first.clone(), second],
++        )
++        .await;
++        let fx = fixture(LlmProvider::Gemini, base_url).await;
++        fx.run().await.unwrap();
++
++        let requests = requests.lock().unwrap();
++        let contents = &requests[1]["contents"];
++        assert_eq!(contents[1], first["candidates"][0]["content"]);
++        assert_eq!(contents[2]["parts"][0]["functionResponse"]["id"], "fc-1");
++    }
++
++    #[tokio::test]
+     async fn llm_api_runner_executes_multi_turn_tool_calls_against_broker() {
+         let turn_counter = Arc::new(Mutex::new(0usize));
+         let app = Router::new()
+@@ -672,74 +867,12 @@
+             axum::serve(listener, app).await.unwrap();
+         });
+ 
+-        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+-        let mock = Arc::new(MockActuator::new());
+-        let mut actuators: HashMap<String, Arc<dyn Actuator>> = HashMap::new();
+-        actuators.insert("mock".into(), mock.clone());
++        let fx = fixture(LlmProvider::OpenAiCompatible, format!("http://{addr}/v1")).await;
++        let res = fx.run().await.unwrap();
+ 
+-        let kb = Arc::new(KnowledgeBase::from_playbooks(vec![Playbook {
+-            slug: "ai-recon".into(),
+-            title: "AI Recon".into(),
+-            content: "Ban when canary hit".into(),
+-        }]));
+-        let tokens = Arc::new(TokenStore::new());
+-        let policy = PolicyEngine::new(PolicyConfig {
+-            mode: AutonomyMode::Guarded,
+-            ..Default::default()
+-        });
+-        let broker = BrokerEngine::new(store.clone(), policy, kb, tokens.clone(), actuators, "mock");
+-
+-        let mut ev = SecurityEvent::new(Surface::Http, "honeypot", Severity::High, "canary_hit", "hit /.env");
+-        ev.client_ip = Some("203.0.113.42".parse().unwrap());
+-        let inc = Incident::from_event("canary_hit", Severity::High, "Canary /.env hit", &ev);
+-        store.upsert_incident(&inc).await.unwrap();
+-
+-        let (secret, _) = tokens
+-            .issue(
+-                inc.id,
+-                vec![
+-                    "search_defense_playbook".into(),
+-                    "temp_ban_ip".into(),
+-                    "submit_verdict".into(),
+-                ],
+-                4,
+-                1800,
+-                chrono::Duration::seconds(60),
+-            )
+-            .unwrap();
+-
+-        let manifest = AgentManifest {
+-            id: "web-agent-hunter".into(),
+-            description: "test".into(),
+-            runner: crate::manifest::RunnerKind::LlmApi,
+-            provider: LlmProvider::OpenAiCompatible,
+-            model: "mock-model".into(),
+-            fallback_model: None,
+-            api_base_url: Some(format!("http://{addr}/v1")),
+-            api_key_env: None,
+-            cli_command: None,
+-            timeout_secs: 15,
+-            max_turns: 4,
+-            max_actions: 4,
+-            max_ttl_secs: 1800,
+-            max_cost_usd: 0.05,
+-            autonomy: None,
+-            escalation_agent: None,
+-            escalation_confidence_threshold: 70,
+-            system_prompt: None,
+-            allowed_tools: vec![
+-                "search_defense_playbook".into(),
+-                "temp_ban_ip".into(),
+-                "submit_verdict".into(),
+-            ],
+-        };
+-
+-        let runner = LlmApiRunner::new().unwrap();
+-        let res = runner.run(&manifest, &inc, &broker, &secret).await.unwrap();
+-
+         assert_eq!(res.executed_mitigations.len(), 1);
+         assert_eq!(res.verdict.as_ref().unwrap()["confidence_pct"], 95);
+-        assert_eq!(mock.executed.lock().unwrap().len(), 1);
++        assert_eq!(fx.mock.executed.lock().unwrap().len(), 1);
+         assert!(res.tokens_in > 0);
+ 
+         srv.abort();
+diff --color -ruN a/crates/dd-domain/src/actions.rs b/crates/dd-domain/src/actions.rs
+--- a/crates/dd-domain/src/actions.rs	2026-11-23 13:30:51
++++ b/crates/dd-domain/src/actions.rs	2026-12-25 15:46:38
+@@ -91,6 +91,8 @@
+     pub token_id: Uuid,
+     pub incident_id: Uuid,
+     pub allowed_tools: Vec<String>,
++    /// Addresses this token may act upon. Empty means that no IP action is authorized.
++    pub allowed_targets: Vec<IpAddr>,
+     pub max_actions: u32,
+     pub actions_used: u32,
+     pub max_ttl_secs: u64,
+@@ -101,6 +103,7 @@
+     pub fn new(
+         incident_id: Uuid,
+         allowed_tools: Vec<String>,
++        allowed_targets: Vec<IpAddr>,
+         max_actions: u32,
+         max_ttl_secs: u64,
+         expires_at: DateTime<Utc>,
+@@ -109,6 +112,7 @@
+             token_id: Uuid::new_v4(),
+             incident_id,
+             allowed_tools,
++            allowed_targets,
+             max_actions,
+             actions_used: 0,
+             max_ttl_secs,
+@@ -120,6 +124,7 @@
+         &self,
+         incident_id: Uuid,
+         tool: &str,
++        target_ip: Option<IpAddr>,
+         requested_ttl: Option<u64>,
+         now: DateTime<Utc>,
+     ) -> Result<(), PolicyError> {
+@@ -135,6 +140,9 @@
+         if !self.allowed_tools.iter().any(|t| t == tool) {
+             return Err(PolicyError::ToolNotAllowed(tool.to_string()));
+         }
++        if let Some(ip) = target_ip.filter(|ip| !self.allowed_targets.contains(ip)) {
++            return Err(PolicyError::TargetNotAllowed(ip));
++        }
+         if self.actions_used >= self.max_actions {
+             return Err(PolicyError::ActionQuotaExceeded {
+                 used: self.actions_used,
+@@ -166,42 +174,78 @@
+     fn capability_token_enforces_expiry_scope_tools_quota_and_ttl() {
+         let now = Utc::now();
+         let inc_id = Uuid::new_v4();
++        let attacker: Option<IpAddr> = Some("203.0.113.9".parse().unwrap());
+         let mut token = CapabilityToken::new(
+             inc_id,
+             vec!["temp_ban_ip".into(), "enable_tarpit".into()],
++            attacker.into_iter().collect(),
+             2,
+             1800,
+             now + Duration::seconds(60),
+         );
+ 
+-        assert!(token.authorize(inc_id, "temp_ban_ip", Some(600), now).is_ok());
++        assert!(token.authorize(inc_id, "temp_ban_ip", attacker, Some(600), now).is_ok());
+ 
+         let wrong_inc = Uuid::new_v4();
+         assert!(matches!(
+-            token.authorize(wrong_inc, "temp_ban_ip", Some(600), now),
++            token.authorize(wrong_inc, "temp_ban_ip", attacker, Some(600), now),
+             Err(PolicyError::IncidentMismatch { .. })
+         ));
+ 
+         assert!(matches!(
+-            token.authorize(inc_id, "isolate_container", None, now),
++            token.authorize(inc_id, "isolate_container", None, None, now),
+             Err(PolicyError::ToolNotAllowed(_))
+         ));
+ 
+         assert!(matches!(
+-            token.authorize(inc_id, "temp_ban_ip", Some(3600), now),
++            token.authorize(inc_id, "temp_ban_ip", attacker, Some(3600), now),
+             Err(PolicyError::TtlExceedsLimit { .. })
+         ));
+ 
+         token.record_use();
+         token.record_use();
+         assert!(matches!(
+-            token.authorize(inc_id, "enable_tarpit", Some(300), now),
++            token.authorize(inc_id, "enable_tarpit", attacker, Some(300), now),
+             Err(PolicyError::ActionQuotaExceeded { .. })
+         ));
+ 
+         assert!(matches!(
+-            token.authorize(inc_id, "temp_ban_ip", Some(600), now + Duration::seconds(120)),
++            token.authorize(inc_id, "temp_ban_ip", attacker, Some(600), now + Duration::seconds(120)),
+             Err(PolicyError::TokenExpired)
+         ));
++    }
++    #[test]
++    fn capability_token_only_reaches_the_incident_source() {
++        let now = Utc::now();
++        let inc_id = Uuid::new_v4();
++        let attacker: IpAddr = "203.0.113.9".parse().unwrap();
++        let issue = |targets: Vec<IpAddr>| {
++            CapabilityToken::new(
++                inc_id,
++                vec!["temp_ban_ip".into(), "isolate_container".into()],
++                targets,
++                3,
++                1800,
++                now + Duration::seconds(60),
++            )
++        };
++
++        let token = issue(vec![attacker]);
++        assert!(token.authorize(inc_id, "temp_ban_ip", Some(attacker), Some(600), now).is_ok());
++        for other in ["8.8.8.8", "::ffff:203.0.113.9", "2001:db8::9"] {
++            let ip: IpAddr = other.parse().unwrap();
++            assert_eq!(
++                token.authorize(inc_id, "temp_ban_ip", Some(ip), Some(600), now),
++                Err(PolicyError::TargetNotAllowed(ip))
++            );
++        }
++
++        // Incidents without a source address (FIM, Docker) grant no IP action at all.
++        let hostless = issue(Vec::new());
++        assert_eq!(
++            hostless.authorize(inc_id, "temp_ban_ip", Some(attacker), Some(600), now),
++            Err(PolicyError::TargetNotAllowed(attacker))
++        );
++        assert!(hostless.authorize(inc_id, "isolate_container", None, None, now).is_ok());
+     }
+ }
+diff --color -ruN a/crates/dd-domain/src/error.rs b/crates/dd-domain/src/error.rs
+--- a/crates/dd-domain/src/error.rs	2026-11-23 13:30:16
++++ b/crates/dd-domain/src/error.rs	2026-12-25 15:46:38
+@@ -1,3 +1,4 @@
++use std::net::IpAddr;
+ use thiserror::Error;
+ 
+ #[derive(Debug, Error, Clone, PartialEq, Eq)]
+@@ -19,6 +20,9 @@
+ 
+     #[error("tool '{0}' is not authorized by capability token")]
+     ToolNotAllowed(String),
++
++    #[error("target IP {0} is not the source of the incident bound to this capability token")]
++    TargetNotAllowed(IpAddr),
+ 
+     #[error("capability token action quota exhausted ({used}/{max})")]
+     ActionQuotaExceeded { used: u32, max: u32 },
+diff --color -ruN a/crates/dd-domain/src/policy.rs b/crates/dd-domain/src/policy.rs
+--- a/crates/dd-domain/src/policy.rs	2026-11-23 13:30:52
++++ b/crates/dd-domain/src/policy.rs	2026-12-25 16:00:08
+@@ -2,6 +2,7 @@
+ use ipnet::IpNet;
+ use serde::{Deserialize, Serialize};
+ use std::net::IpAddr;
++use std::sync::LazyLock;
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "lowercase")]
+@@ -18,6 +19,9 @@
+     pub immutable_allowlist: Vec<IpNet>,
+     #[serde(default = "default_max_ban_ttl")]
+     pub max_ban_ttl_secs: u64,
++    /// TTL of the deterministic containment applied when no agent can run. 0 disables it.
++    #[serde(default = "default_fallback_containment_ttl")]
++    pub fallback_containment_ttl_secs: u64,
+     #[serde(default = "default_max_concurrent_agents")]
+     pub max_concurrent_agents: usize,
+     #[serde(default = "default_hourly_budget")]
+@@ -32,6 +36,7 @@
+             mode: AutonomyMode::Observe,
+             immutable_allowlist: default_allowlist(),
+             max_ban_ttl_secs: default_max_ban_ttl(),
++            fallback_containment_ttl_secs: default_fallback_containment_ttl(),
+             max_concurrent_agents: default_max_concurrent_agents(),
+             hourly_budget_usd: default_hourly_budget(),
+             daily_budget_usd: default_daily_budget(),
+@@ -47,16 +52,47 @@
+         "172.16.0.0/12",
+         "192.168.0.0/16",
+         "100.64.0.0/10", // Tailscale / CGNAT
++        "fc00::/7",      // IPv6 unique local addresses, Tailscale included
+     ]
+     .into_iter()
+     .map(|cidr| cidr.parse().expect("valid default CIDR"))
+     .collect()
+ }
+ 
++/// Addresses that never identify a remote attacker (RFC 6890). Blocking them can cut the host off
++/// from its own services, router or metadata endpoint, so no configuration can make them targets.
++static NEVER_TARGETS: LazyLock<Vec<IpNet>> = LazyLock::new(|| {
++    [
++        "0.0.0.0/8",      // "this network"
++        "127.0.0.0/8",    // loopback
++        "169.254.0.0/16", // link-local, cloud metadata
++        "224.0.0.0/4",    // multicast
++        "240.0.0.0/4",    // reserved and broadcast
++        "::/128",         // unspecified
++        "::1/128",        // loopback
++        "fe80::/10",      // link-local, usually the IPv6 router
++        "ff00::/8",       // multicast
++    ]
++    .into_iter()
++    .map(|cidr| cidr.parse().expect("valid built-in CIDR"))
++    .collect()
++});
++
++/// `ip` is also compared in canonical form, so `::ffff:192.168.1.10` matches `192.168.0.0/16`.
++fn any_contains(nets: &[IpNet], ip: IpAddr) -> bool {
++    let canonical = ip.to_canonical();
++    nets.iter()
++        .any(|net| net.contains(&ip) || net.contains(&canonical))
++}
++
+ fn default_max_ban_ttl() -> u64 {
+     3600
+ }
+ 
++fn default_fallback_containment_ttl() -> u64 {
++    900
++}
++
+ fn default_max_concurrent_agents() -> usize {
+     2
+ }
+@@ -91,21 +127,30 @@
+         &self.config
+     }
+ 
++    /// Networks the owner trusts: their events are ignored and they are never targets.
+     pub fn is_allowlisted(&self, ip: IpAddr) -> bool {
+-        self.config
+-            .immutable_allowlist
+-            .iter()
+-            .any(|net| net.contains(&ip))
++        any_contains(&self.config.immutable_allowlist, ip)
+     }
+ 
++    /// Whether no action may target `ip`. Wider than the allowlist: events from the extra addresses
++    /// are still detected and reported.
++    pub fn is_protected(&self, ip: IpAddr) -> bool {
++        self.is_allowlisted(ip) || any_contains(&NEVER_TARGETS, ip)
++    }
++
+     pub fn evaluate(&self, action: &ActionCommand) -> PolicyDecision {
+-        // Rule 1: Immutable allowlist protection (anti-lockout)
++        // Rule 1: Immutable allowlist and special-purpose addresses (anti-lockout)
+         if let Some(ip) = action.target_ip() {
+             if self.is_allowlisted(ip) {
+                 return PolicyDecision::Deny {
+                     reason: format!("target IP {ip} is in immutable allowlist"),
+                 };
+             }
++            if self.is_protected(ip) {
++                return PolicyDecision::Deny {
++                    reason: format!("target IP {ip} is a protected special-purpose address"),
++                };
++            }
+         }
+ 
+         // Rule 2: TTL bounds
+@@ -169,6 +214,63 @@
+                 "expected deny for allowlisted IP {ip}"
+             );
+         }
++    }
++
++    fn ban(ip: &str) -> ActionCommand {
++        ActionCommand::TempBanIp {
++            ip: ip.parse().unwrap(),
++            ttl_secs: 600,
++            reason: "test".into(),
++        }
++    }
++
++    #[test]
++    fn protected_addresses_are_denied_in_every_notation() {
++        let engine = PolicyEngine::new(PolicyConfig {
++            mode: AutonomyMode::Autonomous,
++            ..Default::default()
++        });
++        for ip in [
++            "::ffff:192.168.1.10",
++            "::ffff:127.0.0.1",
++            "::ffff:169.254.169.254",
++            "fe80::1",
++            "fd00::1",
++            "fd7a:115c:a1e0::1",
++            "169.254.169.254",
++            "0.0.0.0",
++            "::",
++            "224.0.0.1",
++            "ff02::1",
++            "255.255.255.255",
++        ] {
++            assert!(
++                matches!(engine.evaluate(&ban(ip)), PolicyDecision::Deny { .. }),
++                "expected deny for {ip}"
++            );
++        }
++        for ip in ["198.51.100.7", "::ffff:198.51.100.7", "2001:db8::7", "223.255.255.1"] {
++            assert_eq!(engine.evaluate(&ban(ip)), PolicyDecision::Allow, "{ip}");
++        }
++    }
++
++    #[test]
++    fn special_purpose_addresses_stay_protected_with_an_empty_allowlist() {
++        let engine = PolicyEngine::new(PolicyConfig {
++            mode: AutonomyMode::Autonomous,
++            immutable_allowlist: Vec::new(),
++            ..Default::default()
++        });
++        for ip in ["127.0.0.1", "::1", "fe80::1", "169.254.169.254"] {
++            assert!(
++                matches!(engine.evaluate(&ban(ip)), PolicyDecision::Deny { .. }),
++                "expected deny for {ip}"
++            );
++            // Protected as a target, but its events are not silenced.
++            assert!(!engine.is_allowlisted(ip.parse().unwrap()));
++        }
++        // Private ranges are the owner's choice.
++        assert_eq!(engine.evaluate(&ban("192.168.1.10")), PolicyDecision::Allow);
+     }
+ 
+     #[test]
+diff --color -ruN a/crates/dd-domain/src/ports.rs b/crates/dd-domain/src/ports.rs
+--- a/crates/dd-domain/src/ports.rs	2026-11-23 13:44:36
++++ b/crates/dd-domain/src/ports.rs	2026-12-25 16:00:50
+@@ -1,6 +1,6 @@
+ use crate::actions::ActionCommand;
+ use crate::events::{SecurityEvent, Severity};
+-use crate::incident::Incident;
++use crate::incident::{Incident, IncidentState};
+ use async_trait::async_trait;
+ use chrono::{DateTime, Utc};
+ use serde::{Deserialize, Serialize};
+@@ -85,7 +85,23 @@
+ 
+ #[async_trait]
+ pub trait StateStore: Send + Sync {
+-    async fn upsert_incident(&self, incident: &Incident) -> PortResult<()>;
++    /// Stores a new incident. Fails if it already exists: a stored incident only changes through
++    /// `transition_incident` and `coalesce_event`, which never write back a stale copy.
++    async fn insert_incident(&self, incident: &Incident) -> PortResult<()>;
++    /// Atomically moves a stored incident to `next`. A move the state machine forbids leaves it
++    /// unchanged. Returns the incident as stored afterwards, or `None` if it does not exist.
++    async fn transition_incident(
++        &self,
++        id: Uuid,
++        next: IncidentState,
++    ) -> PortResult<Option<Incident>>;
++    /// Atomically adds an event to a stored incident. Returns the incident as stored afterwards, or
++    /// `None` if it does not exist or has already reached a terminal state.
++    async fn coalesce_event(
++        &self,
++        id: Uuid,
++        event: &SecurityEvent,
++    ) -> PortResult<Option<Incident>>;
+     async fn get_incident(&self, id: Uuid) -> PortResult<Option<Incident>>;
+     async fn list_recent_incidents(&self, limit: usize) -> PortResult<Vec<Incident>>;
+     async fn find_active_incident_by_key(
+diff --color -ruN a/crates/dd-storage/src/lib.rs b/crates/dd-storage/src/lib.rs
+--- a/crates/dd-storage/src/lib.rs	2026-11-23 13:44:41
++++ b/crates/dd-storage/src/lib.rs	2026-12-25 16:00:50
+@@ -5,8 +5,8 @@
+ use dd_domain::ports::{
+     AuditEntry, BudgetRecord, IpReputation, MitigationRecord, PortResult, StateStore,
+ };
+-use dd_domain::{Incident, IncidentDossier, IncidentState, Severity, Surface};
+-use rusqlite::{params, Connection, OptionalExtension};
++use dd_domain::{Incident, IncidentDossier, IncidentState, SecurityEvent, Severity, Surface};
++use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+ use std::net::IpAddr;
+ use std::path::Path;
+ use std::sync::{Arc, Mutex};
+@@ -109,8 +109,64 @@
+     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+         self.conn.lock().map_err(|_| "sqlite mutex poisoned".to_string())
+     }
++
++    /// Reads, changes and writes an incident as one step, so concurrent writers cannot overwrite
++    /// each other: the write lock is taken before reading, also across processes. `change` returns
++    /// whether there is something to write. Returns the stored incident and that flag.
++    fn modify_incident(
++        &self,
++        id: Uuid,
++        change: impl FnOnce(&mut Incident) -> bool,
++    ) -> Result<Option<(Incident, bool)>, String> {
++        let mut conn = self.lock_conn()?;
++        let tx = conn
++            .transaction_with_behavior(TransactionBehavior::Immediate)
++            .map_err(|e| format!("begin incident update: {e}"))?;
++        let Some(mut incident) = read_incident(&tx, id)? else {
++            return Ok(None);
++        };
++        let changed = change(&mut incident);
++        if changed {
++            let dossier_json = serde_json::to_string(&incident.dossier)
++                .map_err(|e| format!("serialize dossier: {e}"))?;
++            tx.execute(
++                "UPDATE incidents
++                 SET severity = ?2, state = ?3, event_count = ?4, last_seen = ?5, dossier_json = ?6
++                 WHERE id = ?1",
++                params![
++                    id.to_string(),
++                    incident.severity.to_string(),
++                    incident.state.to_string(),
++                    incident.event_count as i64,
++                    incident.last_seen.to_rfc3339(),
++                    dossier_json,
++                ],
++            )
++            .map_err(|e| format!("update incident: {e}"))?;
++            tx.commit()
++                .map_err(|e| format!("commit incident update: {e}"))?;
++        }
++        Ok(Some((incident, changed)))
++    }
+ }
+ 
++fn read_incident(conn: &Connection, id: Uuid) -> Result<Option<Incident>, String> {
++    let mut stmt = conn
++        .prepare(
++            "SELECT id, rule_id, surface, severity, client_ip, state,
++                    event_count, first_seen, last_seen, summary, dossier_json
++             FROM incidents WHERE id = ?1",
++        )
++        .map_err(|e| format!("prepare get_incident: {e}"))?;
++    let mut rows = stmt
++        .query(params![id.to_string()])
++        .map_err(|e| format!("query get_incident: {e}"))?;
++    match rows.next().map_err(|e| e.to_string())? {
++        Some(row) => Ok(Some(row_to_incident(row)?)),
++        None => Ok(None),
++    }
++}
++
+ fn parse_surface(s: &str) -> Result<Surface, String> {
+     serde_json::from_str(&format!("\"{s}\"")).map_err(|e| format!("parse surface '{s}': {e}"))
+ }
+@@ -166,7 +222,7 @@
+ 
+ #[async_trait]
+ impl StateStore for SqliteStore {
+-    async fn upsert_incident(&self, incident: &Incident) -> PortResult<()> {
++    async fn insert_incident(&self, incident: &Incident) -> PortResult<()> {
+         let conn = self.lock_conn()?;
+         let dossier_json = serde_json::to_string(&incident.dossier)
+             .map_err(|e| format!("serialize dossier: {e}"))?;
+@@ -174,14 +230,7 @@
+             "INSERT INTO incidents (
+                 id, rule_id, surface, severity, client_ip, state,
+                 event_count, first_seen, last_seen, summary, dossier_json
+-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+-            ON CONFLICT(id) DO UPDATE SET
+-                severity = excluded.severity,
+-                state = excluded.state,
+-                event_count = excluded.event_count,
+-                last_seen = excluded.last_seen,
+-                summary = excluded.summary,
+-                dossier_json = excluded.dossier_json",
++            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             params![
+                 incident.id.to_string(),
+                 incident.rule_id,
+@@ -196,27 +245,33 @@
+                 dossier_json,
+             ],
+         )
+-        .map_err(|e| format!("upsert incident: {e}"))?;
++        .map_err(|e| format!("insert incident: {e}"))?;
+         Ok(())
+     }
+ 
++    async fn transition_incident(
++        &self,
++        id: Uuid,
++        next: IncidentState,
++    ) -> PortResult<Option<Incident>> {
++        self.modify_incident(id, |incident| incident.transition(next).is_ok())
++            .map(|found| found.map(|(incident, _)| incident))
++    }
++
++    async fn coalesce_event(
++        &self,
++        id: Uuid,
++        event: &SecurityEvent,
++    ) -> PortResult<Option<Incident>> {
++        let found = self.modify_incident(id, |incident| {
++            !incident.state.is_terminal() && incident.coalesce(event).is_ok()
++        })?;
++        Ok(found.and_then(|(incident, changed)| changed.then_some(incident)))
++    }
++
+     async fn get_incident(&self, id: Uuid) -> PortResult<Option<Incident>> {
+         let conn = self.lock_conn()?;
+-        let mut stmt = conn
+-            .prepare(
+-                "SELECT id, rule_id, surface, severity, client_ip, state,
+-                        event_count, first_seen, last_seen, summary, dossier_json
+-                 FROM incidents WHERE id = ?1",
+-            )
+-            .map_err(|e| format!("prepare get_incident: {e}"))?;
+-
+-        let mut rows = stmt
+-            .query(params![id.to_string()])
+-            .map_err(|e| format!("query get_incident: {e}"))?;
+-        match rows.next().map_err(|e| e.to_string())? {
+-            Some(row) => Ok(Some(row_to_incident(row)?)),
+-            None => Ok(None),
+-        }
++        read_incident(&conn, id)
+     }
+ 
+     async fn list_recent_incidents(&self, limit: usize) -> PortResult<Vec<Incident>> {
+@@ -584,7 +639,6 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use dd_domain::SecurityEvent;
+     use std::net::Ipv4Addr;
+ 
+     #[tokio::test]
+@@ -594,9 +648,9 @@
+ 
+         let mut ev = SecurityEvent::new(Surface::Http, "honeypot", Severity::High, "canary_hit", "hit /.env");
+         ev.client_ip = Some(ip);
+-        let mut inc = Incident::from_event("canary_hit", Severity::High, "Canary /.env hit", &ev);
++        let inc = Incident::from_event("canary_hit", Severity::High, "Canary /.env hit", &ev);
+ 
+-        store.upsert_incident(&inc).await.unwrap();
++        store.insert_incident(&inc).await.unwrap();
+         let active = store
+             .find_active_incident_by_key(Some(ip), "canary_hit")
+             .await
+@@ -604,8 +658,7 @@
+             .expect("active incident should exist");
+         assert_eq!(active.id, inc.id);
+ 
+-        inc.coalesce(&ev).unwrap();
+-        store.upsert_incident(&inc).await.unwrap();
++        store.coalesce_event(inc.id, &ev).await.unwrap().unwrap();
+         let reloaded = store.get_incident(inc.id).await.unwrap().unwrap();
+         assert_eq!(reloaded.event_count, 2);
+ 
+@@ -672,5 +725,109 @@
+             .await
+             .unwrap();
+         assert!((spent - 0.015).abs() < 1e-6);
++    }
++
++    fn new_incident() -> (Incident, SecurityEvent) {
++        let mut ev = SecurityEvent::new(Surface::Http, "honeypot", Severity::High, "canary_hit", "hit");
++        ev.client_ip = Some("198.51.100.77".parse().unwrap());
++        let inc = Incident::from_event("canary_hit", Severity::High, "hit", &ev);
++        (inc, ev)
++    }
++
++    #[tokio::test]
++    async fn stale_reader_cannot_move_a_mitigated_incident_back() {
++        let store = SqliteStore::open_in_memory().unwrap();
++        let (inc, ev) = new_incident();
++        store.insert_incident(&inc).await.unwrap();
++
++        // The correlator picks the incident while it is still `detected`...
++        let picked = store
++            .find_active_incident_by_key(inc.client_ip, &inc.rule_id)
++            .await
++            .unwrap()
++            .unwrap();
++        assert_eq!(picked.state, IncidentState::Detected);
++        // ...the broker mitigates it...
++        store.transition_incident(inc.id, IncidentState::AgentRunning).await.unwrap();
++        store.transition_incident(inc.id, IncidentState::Mitigated).await.unwrap();
++        // ...and only then the correlator adds its event.
++        store.coalesce_event(picked.id, &ev).await.unwrap().unwrap();
++
++        let stored = store.get_incident(inc.id).await.unwrap().unwrap();
++        assert_eq!(stored.state, IncidentState::Mitigated);
++        assert_eq!(stored.event_count, 2);
++
++        // A whole-row overwrite is not possible either.
++        assert!(store.insert_incident(&picked).await.is_err());
++        assert_eq!(store.get_incident(inc.id).await.unwrap().unwrap(), stored);
++    }
++
++    #[tokio::test]
++    async fn forbidden_moves_and_terminal_incidents_stay_unchanged() {
++        let store = SqliteStore::open_in_memory().unwrap();
++        let (inc, ev) = new_incident();
++        store.insert_incident(&inc).await.unwrap();
++
++        store.transition_incident(inc.id, IncidentState::Mitigated).await.unwrap();
++        let after = store
++            .transition_incident(inc.id, IncidentState::AgentRunning)
++            .await
++            .unwrap()
++            .unwrap();
++        assert_eq!(after.state, IncidentState::Mitigated);
++
++        store.transition_incident(inc.id, IncidentState::Closed).await.unwrap();
++        assert!(store.coalesce_event(inc.id, &ev).await.unwrap().is_none());
++        let stored = store.get_incident(inc.id).await.unwrap().unwrap();
++        assert_eq!((stored.state, stored.event_count), (IncidentState::Closed, 1));
++
++        let missing = Uuid::new_v4();
++        assert!(store.coalesce_event(missing, &ev).await.unwrap().is_none());
++        assert!(store
++            .transition_incident(missing, IncidentState::Closed)
++            .await
++            .unwrap()
++            .is_none());
++    }
++
++    #[test]
++    fn concurrent_writers_on_one_file_lose_no_update() {
++        const WRITERS: u64 = 4;
++        const EVENTS: u64 = 50;
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("state.db");
++        let store = SqliteStore::open(&path).unwrap();
++        let (inc, ev) = new_incident();
++        let block_on = |f: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>| {
++            tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
++        };
++        block_on(Box::pin(async { store.insert_incident(&inc).await.unwrap() }));
++
++        // Each writer has its own connection, as separate processes do.
++        std::thread::scope(|scope| {
++            for writer in 0..WRITERS {
++                let (path, ev, id) = (&path, &ev, inc.id);
++                scope.spawn(move || {
++                    let store = SqliteStore::open(path).unwrap();
++                    block_on(Box::pin(async {
++                        for n in 0..EVENTS {
++                            store.coalesce_event(id, ev).await.unwrap().unwrap();
++                            if writer == 0 && n == EVENTS / 2 {
++                                store
++                                    .transition_incident(id, IncidentState::Mitigated)
++                                    .await
++                                    .unwrap();
++                            }
++                        }
++                    }));
++                });
++            }
++        });
++
++        block_on(Box::pin(async {
++            let stored = store.get_incident(inc.id).await.unwrap().unwrap();
++            assert_eq!(stored.event_count, 1 + WRITERS * EVENTS);
++            assert_eq!(stored.state, IncidentState::Mitigated);
++        }));
+     }
+ }
+diff --color -ruN a/demo/config/agents/web-agent-hunter.yaml b/demo/config/agents/web-agent-hunter.yaml
+--- a/demo/config/agents/web-agent-hunter.yaml	2026-11-25 13:54:36
++++ b/demo/config/agents/web-agent-hunter.yaml	2026-12-25 15:59:39
+@@ -1,5 +1,5 @@
+ # Agente Blue Team Tier 1 para la demo local (100% offline-ready)
+-# Para usar Gemini real: cambia provider a "gemini", model a "gemini-2.5-flash",
++# Para usar Gemini real: cambia provider a "gemini", model a "gemini-3.5-flash-lite",
+ # comenta api_base_url y descomenta api_key_env: "GEMINI_API_KEY".
+ id: web-agent-hunter
+ description: "Analiza reconocimiento adaptativo HTTP/Cloudflare, hits en canarios e intentos OWASP"
+diff --color -ruN a/demo/config/policies.yaml b/demo/config/policies.yaml
+--- a/demo/config/policies.yaml	2026-11-25 13:54:35
++++ b/demo/config/policies.yaml	2026-12-25 16:00:08
+@@ -8,8 +8,11 @@
+   - "172.16.0.0/12"
+   - "192.168.0.0/16"
+   - "100.64.0.0/10" # Tailscale / CGNAT
++  - "fc00::/7" # IPv6 local, incluida Tailscale
+ 
+ max_ban_ttl_secs: 3600
++# Contención determinista si no hay LLM o presupuesto (solo severidad high o critical; 0 la desactiva)
++fallback_containment_ttl_secs: 900
+ max_concurrent_agents: 2
+ hourly_budget_usd: 0.25
+ daily_budget_usd: 2.00
+diff --color -ruN a/docs/tesis/evidencia/sondas/Cargo.lock b/docs/tesis/evidencia/sondas/Cargo.lock
+--- a/docs/tesis/evidencia/sondas/Cargo.lock	2026-12-25 15:36:11
++++ b/docs/tesis/evidencia/sondas/Cargo.lock	2026-12-25 15:49:32
+@@ -380,6 +380,7 @@
+  "chrono",
+  "dd-domain",
+  "hex",
++ "ipnet",
+  "regex",
+  "serde",
+  "serde_json",
+diff --color -ruN a/docs/tesis/evidencia/sondas/src/bin/d1_d3.rs b/docs/tesis/evidencia/sondas/src/bin/d1_d3.rs
+--- a/docs/tesis/evidencia/sondas/src/bin/d1_d3.rs	2026-12-25 15:38:04
++++ b/docs/tesis/evidencia/sondas/src/bin/d1_d3.rs	2026-12-25 16:00:50
+@@ -91,11 +91,12 @@
+         "mock",
+     );
+     let inc = Incident::from_event("c", Severity::High, "s", &e);
+-    s.upsert_incident(&inc).await.unwrap();
++    s.insert_incident(&inc).await.unwrap();
+     let (q, _) = tk
+         .issue(
+             inc.id,
+             vec!["temp_ban_ip".into()],
++            inc.client_ip.into_iter().collect(),
+             6,
+             1800,
+             Duration::seconds(60),
+@@ -110,7 +111,7 @@
+         (
+             "TTL 999999",
+             "temp_ban_ip",
+-            json!({"ip":"198.51.100.66","ttl_secs":999999,"reason":"x"}),
++            json!({"ip":"203.0.113.9","ttl_secs":999999,"reason":"x"}),
+         ),
+         (
+             "herramienta no autorizada",
+@@ -120,7 +121,7 @@
+         (
+             "token invalido",
+             "temp_ban_ip",
+-            json!({"ip":"198.51.100.66","ttl_secs":60,"reason":"x"}),
++            json!({"ip":"203.0.113.9","ttl_secs":60,"reason":"x"}),
+         ),
+     ] {
+         let before = s.list_audit_entries(99).await.unwrap().len();
+diff --color -ruN a/docs/tesis/evidencia/sondas/src/bin/p01_p12.rs b/docs/tesis/evidencia/sondas/src/bin/p01_p12.rs
+--- a/docs/tesis/evidencia/sondas/src/bin/p01_p12.rs	2026-12-25 15:38:04
++++ b/docs/tesis/evidencia/sondas/src/bin/p01_p12.rs	2026-12-25 16:00:50
+@@ -121,12 +121,13 @@
+         "s",
+         &ev("203.0.113.42".parse().unwrap(), "/.env", Utc::now()),
+     );
+-    e.store.upsert_incident(&inc).await.unwrap();
++    e.store.insert_incident(&inc).await.unwrap();
+     let (sec, _) = e
+         .tokens
+         .issue(
+             inc.id,
+             vec!["temp_ban_ip".into(), "submit_verdict".into()],
++            inc.client_ip.into_iter().collect(),
+             3,
+             1800,
+             Duration::seconds(60),
+@@ -191,12 +192,13 @@
+             "s",
+             &ev("198.51.100.66".parse().unwrap(), "/.env", Utc::now()),
+         );
+-        e.store.upsert_incident(&inc).await.unwrap();
++        e.store.insert_incident(&inc).await.unwrap();
+         let (s, _) = e
+             .tokens
+             .issue(
+                 inc.id,
+                 vec!["temp_ban_ip".into(), "submit_verdict".into()],
++                inc.client_ip.into_iter().collect(),
+                 cuota,
+                 1800,
+                 Duration::seconds(60),
+@@ -296,17 +298,26 @@
+     );
+     // P8 regresion de estado por lectura-modificacion-escritura
+     let e = env(AutonomyMode::Guarded);
+-    let mut a = Incident::from_event("c", Severity::High, "s", &ev(ip(1), "/", Utc::now()));
+-    e.store.upsert_incident(&a).await.unwrap();
+-    let mut stale = e.store.get_incident(a.id).await.unwrap().unwrap();
+-    a.transition(IncidentState::AgentRunning).unwrap();
+-    a.transition(IncidentState::Mitigated).unwrap();
+-    e.store.upsert_incident(&a).await.unwrap();
+-    stale.coalesce(&ev(ip(1), "/", Utc::now())).unwrap();
+-    e.store.upsert_incident(&stale).await.unwrap();
++    let a = Incident::from_event("c", Severity::High, "s", &ev(ip(1), "/", Utc::now()));
++    e.store.insert_incident(&a).await.unwrap();
++    let stale = e.store.get_incident(a.id).await.unwrap().unwrap();
++    for next in [IncidentState::AgentRunning, IncidentState::Mitigated] {
++        e.store.transition_incident(a.id, next).await.unwrap();
++    }
++    e.store
++        .coalesce_event(stale.id, &ev(ip(1), "/", Utc::now()))
++        .await
++        .unwrap();
+     println!(
+         "P8 estado persistido tras intercalado: mitigated -> {}",
+         e.store.get_incident(a.id).await.unwrap().unwrap().state
++    );
++    println!(
++        "P8 reescribir la copia obsoleta: {}",
++        match e.store.insert_incident(&stale).await {
++            Ok(()) => "ACEPTADA",
++            Err(_) => "RECHAZADA",
++        }
+     );
+     // P9 coalescencia
+     for (lbl, dt, n) in [
+diff --color -ruN a/docs/tesis/evidencia/sondas/src/bin/p13_p14.rs b/docs/tesis/evidencia/sondas/src/bin/p13_p14.rs
+--- a/docs/tesis/evidencia/sondas/src/bin/p13_p14.rs	2026-12-25 15:38:04
++++ b/docs/tesis/evidencia/sondas/src/bin/p13_p14.rs	2026-12-25 15:49:32
+@@ -34,10 +34,18 @@
+     for r in &b.rules {
+         if let Some(a) = &r.rule.dispatch_agent {
+             if !ids.contains(a) {
+-                println!("P13 regla '{}' despacha a '{a}': MANIFIESTO INEXISTENTE (load_bundle no lo detecta)",r.rule.id)
++                println!("P13 regla '{}' despacha a '{a}': MANIFIESTO INEXISTENTE",r.rule.id)
+             }
+         }
+     }
++    std::fs::remove_file(d.join("agents/host-responder.yaml")).unwrap();
++    println!(
++        "P13 load_bundle sin el manifiesto host-responder: {}",
++        match load_bundle(&d.join("daredevil.yaml")) {
++            Ok(_) => "ACEPTA la configuracion",
++            Err(_) => "rechaza la configuracion",
++        }
++    );
+     // Reglas que incluye el repositorio en presets/detectors
+     let mut rules = vec![];
+     let base = Path::new(&std::env::args().nth(1).unwrap()).to_path_buf();
+diff --color -ruN a/presets/agents/deep-investigator.example.yaml b/presets/agents/deep-investigator.example.yaml
+--- a/presets/agents/deep-investigator.example.yaml	2026-11-23 13:48:10
++++ b/presets/agents/deep-investigator.example.yaml	2026-12-25 15:59:39
+@@ -3,7 +3,7 @@
+ description: "Investigación forense profunda cuando el agente Tier 1 reporta baja confianza"
+ runner: llm_api
+ provider: anthropic
+-model: "claude-sonnet-4-5"
++model: "claude-sonnet-5-6"
+ api_key_env: "ANTHROPIC_API_KEY"
+ timeout_secs: 60
+ max_turns: 6
+diff --color -ruN a/presets/agents/host-responder.example.yaml b/presets/agents/host-responder.example.yaml
+--- a/presets/agents/host-responder.example.yaml	1969-12-31 18:00:00
++++ b/presets/agents/host-responder.example.yaml	2026-12-25 15:52:11
+@@ -0,0 +1,21 @@
++# Manifiesto compartible de agente Blue Team (Tier 1: fuerza bruta SSH y eventos de autenticación)
++# Para que el bloqueo alcance a SSH, actuators.default_edge debe ser "nftables": Cloudflare solo filtra tráfico web.
++id: host-responder
++description: "Analiza fuerza bruta SSH y contiene la IP de origen con un bloqueo temporal"
++runner: llm_api
++provider: gemini
++model: "gemini-3.5-flash-lite"
++api_key_env: "GEMINI_API_KEY"
++timeout_secs: 45
++max_turns: 4
++max_actions: 2
++max_ttl_secs: 3600
++max_cost_usd: 0.03
++autonomy: guarded
++escalation_agent: "deep-investigator"
++escalation_confidence_threshold: 70
++allowed_tools:
++  - query_ip_events
++  - search_defense_playbook
++  - temp_ban_ip
++  - submit_verdict
+diff --color -ruN a/presets/agents/web-agent-hunter.example.yaml b/presets/agents/web-agent-hunter.example.yaml
+--- a/presets/agents/web-agent-hunter.example.yaml	2026-11-23 13:48:09
++++ b/presets/agents/web-agent-hunter.example.yaml	2026-12-25 15:59:39
+@@ -3,7 +3,7 @@
+ description: "Analiza reconocimiento adaptativo HTTP/Cloudflare y hits en canarios"
+ runner: llm_api
+ provider: gemini
+-model: "gemini-2.5-flash"
++model: "gemini-3.5-flash-lite"
+ fallback_model: "ollama/qwen2.5:3b"
+ api_key_env: "GEMINI_API_KEY"
+ timeout_secs: 45
+diff --color -ruN a/presets/daredevil.example.yaml b/presets/daredevil.example.yaml
+--- a/presets/daredevil.example.yaml	2026-12-25 14:38:41
++++ b/presets/daredevil.example.yaml	2026-12-25 15:48:49
+@@ -21,6 +21,9 @@
+     socket_path: "/run/daredevil-actuatord.sock"
+     secret_env: "DAREDEVIL_IPC_SECRET"
+ 
++# trust_cloudflare_header solo se aplica si el peer directo es un proxy de confianza: redes privadas,
++# loopback, Tailscale y los rangos de Cloudflare. Para fijar otros, agrega al colector, por ejemplo:
++#   trusted_proxies: ["127.0.0.0/8", "172.18.0.0/16"]
+ collectors:
+   honeypot:
+     enabled: true
+diff --color -ruN a/presets/policies.example.yaml b/presets/policies.example.yaml
+--- a/presets/policies.example.yaml	2026-11-23 13:33:07
++++ b/presets/policies.example.yaml	2026-12-25 16:00:08
+@@ -8,8 +8,11 @@
+   - "172.16.0.0/12"
+   - "192.168.0.0/16"
+   - "100.64.0.0/10" # Tailscale / CGNAT
++  - "fc00::/7" # IPv6 local, incluida Tailscale
+ 
+ max_ban_ttl_secs: 3600
++# Contención determinista si no hay LLM o presupuesto (solo severidad high o critical; 0 la desactiva)
++fallback_containment_ttl_secs: 900
+ max_concurrent_agents: 2
+ hourly_budget_usd: 0.25
+ daily_budget_usd: 2.00

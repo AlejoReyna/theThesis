@@ -1,0 +1,15 @@
+[package]
+name = "daredevil-actuatord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+dd-broker = { path = "../../crates/dd-broker" }
+dd-domain = { path = "../../crates/dd-domain" }
+serde_yaml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

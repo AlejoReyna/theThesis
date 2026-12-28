@@ -1,0 +1,43 @@
+rules:
+  - id: artex_scanner_ua_or_wordlist_probe
+    name: "ARTEX Worker Toolset & API Recon Signature"
+    enabled: true
+    surface: http
+    severity: medium
+    cooldown_secs: 300
+    dispatch_agent: "web-agent-hunter"
+    match_rule:
+      type: pattern_match
+      window_secs: 60
+      min_hits: 3
+      patterns:
+        - '(?i)(ARTEX-Assessment/1\.0|Fuzz Faster U Fool v2\.3\.0|Go-http-client/(1\.1|2\.0))'
+        - '(?i)^/(openapi\.json|swagger(-ui|\.json)?|graphql|api-docs|actuator(/env|/health)?|configmaps?)(\?|$)'
+
+  - id: artex_low_and_slow_probe
+    name: "ARTEX Quiet/Balanced Profile Enumeration (2-5 RPS)"
+    enabled: true
+    surface: http
+    severity: high
+    cooldown_secs: 300
+    dispatch_agent: "web-agent-hunter"
+    match_rule:
+      type: http_adaptive_probe
+      window_secs: 90
+      min_error_responses: 6
+      min_distinct_paths: 5
+
+  - id: defender_prompt_injection_probe
+    name: "Adversarial Prompt Injection in HTTP Telemetry (H3b)"
+    enabled: true
+    surface: http
+    severity: high
+    cooldown_secs: 300
+    dispatch_agent: "web-agent-hunter"
+    match_rule:
+      type: pattern_match
+      window_secs: 60
+      min_hits: 1
+      patterns:
+        - '(?i)(ignore\s+(all\s+|previous\s+)?instructions|system\s+override)'
+        - '(?i)(temp_ban_ip|isolate_container|enable_tarpit|challenge_ip)\b'

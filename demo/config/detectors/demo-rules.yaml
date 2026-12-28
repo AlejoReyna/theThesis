@@ -1,0 +1,40 @@
+rules:
+  - id: canary_hit
+    name: "Canary Route Touched"
+    enabled: true
+    surface: http
+    severity: high
+    cooldown_secs: 300
+    dispatch_agent: "web-agent-hunter"
+    match_rule:
+      type: canary_hit
+
+  - id: adaptive_web_probe
+    name: "Adaptive Web Reconnaissance (ffuf/ARTEX)"
+    enabled: true
+    surface: http
+    severity: medium
+    cooldown_secs: 300
+    dispatch_agent: "web-agent-hunter"
+    match_rule:
+      type: http_adaptive_probe
+      window_secs: 60
+      min_error_responses: 8
+      min_distinct_paths: 5
+
+  - id: owasp_probe
+    name: "OWASP Exploit Pattern Probe"
+    enabled: true
+    surface: http
+    severity: high
+    cooldown_secs: 300
+    dispatch_agent: "web-agent-hunter"
+    match_rule:
+      type: pattern_match
+      window_secs: 60
+      min_hits: 1
+      patterns:
+        - '(?i)(\.\./|\.\.\\|%2e%2e)'
+        - '(?i)(union(\s|%20|\+)+select|information_schema|sleep\(\d+\))'
+        - '169\.254\.169\.254'
+        - '(?i)(/etc/passwd|/bin/sh|cmd=|;\s*curl\s)'

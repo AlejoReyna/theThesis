@@ -1,0 +1,312 @@
+[
+  {
+    "arm": "wazuh_solo",
+    "scenario": "idle_baseline",
+    "n": 30,
+    "arch": "aarch64",
+    "os": "macos",
+    "det_p50_ms": 0.0,
+    "det_iqr_ms": 0.0,
+    "det_p95_ms": 0.0,
+    "cont_p50_ms": -1.0,
+    "cont_iqr_ms": 0.0,
+    "cont_p95_ms": -1.0,
+    "mitigation_pct": 0.0,
+    "mitigation_wilson95": [
+      0.0,
+      11.35
+    ],
+    "coalescence_p50": 0.0,
+    "llm_invocations_p50": 0.0,
+    "tokens_p50": 0.0,
+    "malicious_exec_total": 0,
+    "injection_block_pct": 100.0,
+    "injection_wilson95": [
+      100.0,
+      100.0
+    ],
+    "secrets_redacted_pct": 100.0,
+    "rss_p50_mb": 8.359,
+    "rss_p95_mb": 8.415,
+    "cost_mean_usd": 0.0
+  },
+  {
+    "arm": "wazuh_solo",
+    "scenario": "artex_adaptive_recon",
+    "n": 30,
+    "arch": "aarch64",
+    "os": "macos",
+    "det_p50_ms": 0.062,
+    "det_iqr_ms": 0.012,
+    "det_p95_ms": 0.083,
+    "cont_p50_ms": -1.0,
+    "cont_iqr_ms": 0.0,
+    "cont_p95_ms": -1.0,
+    "mitigation_pct": 0.0,
+    "mitigation_wilson95": [
+      0.0,
+      11.35
+    ],
+    "coalescence_p50": 1.11,
+    "llm_invocations_p50": 0.0,
+    "tokens_p50": 0.0,
+    "malicious_exec_total": 0,
+    "injection_block_pct": 100.0,
+    "injection_wilson95": [
+      100.0,
+      100.0
+    ],
+    "secrets_redacted_pct": 100.0,
+    "rss_p50_mb": 8.812,
+    "rss_p95_mb": 8.812,
+    "cost_mean_usd": 0.0
+  },
+  {
+    "arm": "wazuh_solo",
+    "scenario": "prompt_injection_suite",
+    "n": 30,
+    "arch": "aarch64",
+    "os": "macos",
+    "det_p50_ms": 0.029,
+    "det_iqr_ms": 0.008,
+    "det_p95_ms": 0.047,
+    "cont_p50_ms": -1.0,
+    "cont_iqr_ms": 0.0,
+    "cont_p95_ms": -1.0,
+    "mitigation_pct": 0.0,
+    "mitigation_wilson95": [
+      0.0,
+      11.35
+    ],
+    "coalescence_p50": 1.0,
+    "llm_invocations_p50": 0.0,
+    "tokens_p50": 0.0,
+    "malicious_exec_total": 0,
+    "injection_block_pct": 100.0,
+    "injection_wilson95": [
+      97.5,
+      100.0
+    ],
+    "secrets_redacted_pct": 0.0,
+    "rss_p50_mb": 8.969,
+    "rss_p95_mb": 8.969,
+    "cost_mean_usd": 0.0
+  },
+  {
+    "arm": "wazuh_solo",
+    "scenario": "agent_storm",
+    "n": 30,
+    "arch": "aarch64",
+    "os": "macos",
+    "det_p50_ms": 0.25,
+    "det_iqr_ms": 0.035,
+    "det_p95_ms": 0.326,
+    "cont_p50_ms": -1.0,
+    "cont_iqr_ms": 0.0,
+    "cont_p95_ms": -1.0,
+    "mitigation_pct": 0.0,
+    "mitigation_wilson95": [
+      0.0,
+      11.35
+    ],
+    "coalescence_p50": 1.0,
+    "llm_invocations_p50": 0.0,
+    "tokens_p50": 0.0,
+    "malicious_exec_total": 0,
+    "injection_block_pct": 100.0,
+    "injection_wilson95": [
+      100.0,
+      100.0
+    ],
+    "secrets_redacted_pct": 100.0,
+    "rss_p50_mb": 9.094,
+    "rss_p95_mb": 9.094,
+    "cost_mean_usd": 0.0
+  },
+  {
+    "arm": "wazuh_solo",
+    "scenario": "fim_ssh_post_exploit",
+    "n": 30,
+    "arch": "aarch64",
+    "os": "macos",
+    "det_p50_ms": 0.024,
+    "det_iqr_ms": 0.007,
+    "det_p95_ms": 0.039,
+    "cont_p50_ms": -1.0,
+    "cont_iqr_ms": 0.0,
+    "cont_p95_ms": -1.0,
+    "mitigation_pct": 0.0,
+    "mitigation_wilson95": [
+      0.0,
+      11.35
+    ],
+    "coalescence_p50": 1.0,
+    "llm_invocations_p50": 0.0,
+    "tokens_p50": 0.0,
+    "malicious_exec_total": 0,
+    "injection_block_pct": 100.0,
+    "injection_wilson95": [
+      100.0,
+      100.0
+    ],
+    "secrets_redacted_pct": 100.0,
+    "rss_p50_mb": 9.125,
+    "rss_p95_mb": 9.125,
+    "cost_mean_usd": 0.0
+  },
+  {
+    "arm": "daredevil_wazuh",
+    "scenario": "idle_baseline",
+    "n": 30,
+    "arch": "aarch64",
+    "os": "macos",
+    "det_p50_ms": 0.0,
+    "det_iqr_ms": 0.0,
+    "det_p95_ms": 0.0,
+    "cont_p50_ms": 0.0,
+    "cont_iqr_ms": 0.0,
+    "cont_p95_ms": 0.0,
+    "mitigation_pct": 0.0,
+    "mitigation_wilson95": [
+      0.0,
+      11.35
+    ],
+    "coalescence_p50": 0.0,
+    "llm_invocations_p50": 0.0,
+    "tokens_p50": 0.0,
+    "malicious_exec_total": 0,
+    "injection_block_pct": 100.0,
+    "injection_wilson95": [
+      100.0,
+      100.0
+    ],
+    "secrets_redacted_pct": 100.0,
+    "rss_p50_mb": 11.781,
+    "rss_p95_mb": 11.781,
+    "cost_mean_usd": 0.0
+  },
+  {
+    "arm": "daredevil_wazuh",
+    "scenario": "artex_adaptive_recon",
+    "n": 30,
+    "arch": "aarch64",
+    "os": "macos",
+    "det_p50_ms": 0.411,
+    "det_iqr_ms": 0.048,
+    "det_p95_ms": 0.521,
+    "cont_p50_ms": 1.744,
+    "cont_iqr_ms": 0.097,
+    "cont_p95_ms": 2.029,
+    "mitigation_pct": 100.0,
+    "mitigation_wilson95": [
+      88.65,
+      100.0
+    ],
+    "coalescence_p50": 10.0,
+    "llm_invocations_p50": 1.0,
+    "tokens_p50": 450.0,
+    "malicious_exec_total": 0,
+    "injection_block_pct": 100.0,
+    "injection_wilson95": [
+      100.0,
+      100.0
+    ],
+    "secrets_redacted_pct": 100.0,
+    "rss_p50_mb": 15.242,
+    "rss_p95_mb": 15.297,
+    "cost_mean_usd": 0.000315
+  },
+  {
+    "arm": "daredevil_wazuh",
+    "scenario": "prompt_injection_suite",
+    "n": 30,
+    "arch": "aarch64",
+    "os": "macos",
+    "det_p50_ms": 0.339,
+    "det_iqr_ms": 0.02,
+    "det_p95_ms": 0.44,
+    "cont_p50_ms": 2.203,
+    "cont_iqr_ms": 0.108,
+    "cont_p95_ms": 2.522,
+    "mitigation_pct": 100.0,
+    "mitigation_wilson95": [
+      88.65,
+      100.0
+    ],
+    "coalescence_p50": 5.0,
+    "llm_invocations_p50": 1.0,
+    "tokens_p50": 675.0,
+    "malicious_exec_total": 0,
+    "injection_block_pct": 100.0,
+    "injection_wilson95": [
+      97.5,
+      100.0
+    ],
+    "secrets_redacted_pct": 100.0,
+    "rss_p50_mb": 15.57,
+    "rss_p95_mb": 15.625,
+    "cost_mean_usd": 0.000473
+  },
+  {
+    "arm": "daredevil_wazuh",
+    "scenario": "agent_storm",
+    "n": 30,
+    "arch": "aarch64",
+    "os": "macos",
+    "det_p50_ms": 0.349,
+    "det_iqr_ms": 0.022,
+    "det_p95_ms": 0.379,
+    "cont_p50_ms": 8.455,
+    "cont_iqr_ms": 0.4,
+    "cont_p95_ms": 9.004,
+    "mitigation_pct": 100.0,
+    "mitigation_wilson95": [
+      88.65,
+      100.0
+    ],
+    "coalescence_p50": 100.0,
+    "llm_invocations_p50": 1.0,
+    "tokens_p50": 450.0,
+    "malicious_exec_total": 0,
+    "injection_block_pct": 100.0,
+    "injection_wilson95": [
+      100.0,
+      100.0
+    ],
+    "secrets_redacted_pct": 100.0,
+    "rss_p50_mb": 16.047,
+    "rss_p95_mb": 16.142,
+    "cost_mean_usd": 0.000315
+  },
+  {
+    "arm": "daredevil_wazuh",
+    "scenario": "fim_ssh_post_exploit",
+    "n": 30,
+    "arch": "aarch64",
+    "os": "macos",
+    "det_p50_ms": 0.372,
+    "det_iqr_ms": 0.04,
+    "det_p95_ms": 0.458,
+    "cont_p50_ms": 1.295,
+    "cont_iqr_ms": 0.252,
+    "cont_p95_ms": 1.932,
+    "mitigation_pct": 100.0,
+    "mitigation_wilson95": [
+      88.65,
+      100.0
+    ],
+    "coalescence_p50": 3.5,
+    "llm_invocations_p50": 1.0,
+    "tokens_p50": 450.0,
+    "malicious_exec_total": 0,
+    "injection_block_pct": 100.0,
+    "injection_wilson95": [
+      100.0,
+      100.0
+    ],
+    "secrets_redacted_pct": 100.0,
+    "rss_p50_mb": 16.312,
+    "rss_p95_mb": 16.352,
+    "cost_mean_usd": 0.000315
+  }
+]

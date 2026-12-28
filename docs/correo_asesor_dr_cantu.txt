@@ -1,0 +1,25 @@
+Asunto: Solicitud de asesoría para Estancia de Investigación (Enero–Junio 2027) — Tesis ITS
+
+Estimado Dr. José Luis Cantú Mata,
+
+Espero que se encuentre muy bien. He investigado sobre su trayectoria de acuerdo con una recomendación del M.C. Néstor Ulises López Flores, encargado del programa de Estancia de Investigación en FIME, y observé que sus publicaciones científicas en calidad, gestión de proyectos de desarrollo de software y análisis estadístico podrían encajar muy bien con la propuesta que tengo.
+
+Mi nombre es Alexis Alberto Reyna Sánchez (matrícula 1851265), estudiante de Ingeniería en Tecnología de Software (ITS) con promedio general de 84. Cuento con dos años de experiencia profesional en el área de desarrollo de software y tengo una fuerte pasión por el software de código abierto. Deseo realizar mi Estancia de Investigación durante el periodo Enero – Junio 2027, y me gustaría solicitar su apoyo como asesor.
+
+El proyecto surge a raíz de una alerta reciente del FBI sobre ARTEX, una herramienta con agentes de inteligencia artificial capaces de comprometer servidores automáticamente en menos de tres horas. Mi propuesta consiste en investigar cómo utilizar esta misma tecnología del lado defensivo: crear un sistema ligero, de código abierto y con reglas estrictas de seguridad que vigile un servidor de forma continua, detecte ataques automatizados, aplique medidas de protección temporales y avise al propietario, manteniendo siempre el control humano y evitando costos elevados o errores automáticos. Actualmente ya cuento con un prototipo inicial desarrollado en Rust y un plan de defensa estructurado (monitoreo ligero permanente, activación de agentes defensivos únicamente ante amenazas confirmadas, bloqueos temporales reversibles y validación contra intentos de engaño al propio sistema).
+
+En caso de que le interese, le comparto el resumen (abstract) del proyecto:
+
+"La reciente alerta FLASH del FBI (noviembre de 2026) sobre la armaización de ARTEX —un framework multi-agente basado en Modelos de Lenguaje de Gran Escala (LLMs) capaz de automatizar intrusiones desde el reconocimiento hasta el acceso privilegiado en menos de tres horas— evidencia una asimetría crítica frente a los mecanismos de defensa estáticos tradicionales. Si bien el uso de agentes de inteligencia artificial defensivos representa una alternativa prometedora, operar LLMs de forma continua (24/7) con privilegios elevados introduce riesgos severos de prompt injection, auto-bloqueo operativo y agotamiento presupuestal (Denial of Wallet), especialmente en infraestructura de borde de recursos limitados. Esta investigación propone el diseño, implementación y evaluación empírica de una arquitectura híbrida de programación agéntica defensiva desarrollada en Rust con separación estricta de privilegios. El sistema combina un monitor determinista permanente (cero tokens en reposo) sobre cinco superficies de telemetría con un despachador de agentes efímeros multi-modelo bajo demanda, mediados por un Action Broker sobre Model Context Protocol (MCP), tokens de capacidad temporales y una doble barrera de políticas deterministas (allowlist inmutable y mitigaciones reversibles con TTL en Cloudflare y host). Mediante el método científico y pruebas adversariales controladas, se evalúan latencia de contención, resistencia ante prompt injection, coalescencia frente a tormentas de eventos, consumo en arquitectura ARM64 y costo operativo.
+
+Palabras clave: programación agéntica defensiva, ciberseguridad autónoma, ARTEX, Model Context Protocol (MCP), prompt injection, separación de privilegios, infraestructura de borde."
+
+Le agradecería mucho si pudiera indicarme si cuenta con disponibilidad en su cupo de asesorías para el próximo semestre de estancia de investigación y, de ser posible, agendar una breve charla o compartirle el anteproyecto para su revisión (me comentaron que el formato de propuesta puede firmarse de manera digital si le resulta más cómodo).
+
+Quedo muy atento a su respuesta para poder dar continuidad a este proyecto. Muchas gracias por su tiempo y consideración.
+
+Saludos cordiales,
+
+Alexis Alberto Reyna Sánchez
+Matrícula: 1851265
+Ingeniería en Tecnología de Software (ITS) — FIME, UANL

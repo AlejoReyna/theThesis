@@ -1,0 +1,68 @@
+rules:
+  - id: wazuh_artex_http_signature
+    name: "Wazuh ARTEX Autonomous Web Reconnaissance / Exploitation"
+    enabled: true
+    surface: http
+    severity: high
+    cooldown_secs: 300
+    dispatch_agent: "web-agent-hunter"
+    match_rule:
+      type: wazuh_alert
+      rule_ids:
+        - "100502"
+        - "100503"
+        - "100504"
+        - "100505"
+        - "31151"
+        - "31103"
+        - "31104"
+        - "31105"
+        - "31106"
+      groups:
+        - "artex"
+        - "web_scan"
+        - "attack"
+      min_level: 7
+      min_hits: 1
+      window_secs: 60
+
+  - id: wazuh_artex_auth_correlated
+    name: "Wazuh High-Severity SSH / Credential Stuffing Alert"
+    enabled: true
+    surface: auth
+    severity: high
+    cooldown_secs: 300
+    dispatch_agent: "deep-investigator"
+    match_rule:
+      type: wazuh_alert
+      rule_ids:
+        - "100506"
+        - "5712"
+        - "5720"
+        - "5758"
+      groups:
+        - "artex"
+        - "authentication_failures"
+      min_level: 8
+      min_hits: 1
+      window_secs: 120
+
+  - id: wazuh_host_post_exploitation
+    name: "Wazuh Host / Container Post-Exploitation Alert"
+    enabled: true
+    surface: host
+    severity: critical
+    cooldown_secs: 120
+    dispatch_agent: "deep-investigator"
+    match_rule:
+      type: wazuh_alert
+      rule_ids:
+        - "100507"
+        - "100508"
+      groups:
+        - "artex"
+        - "docker"
+        - "rootcheck"
+      min_level: 10
+      min_hits: 1
+      window_secs: 60

@@ -1,0 +1,24 @@
+# Agente Blue Team Tier 1 para la demo local (100% offline-ready)
+# Para usar Gemini real: cambia provider a "gemini", model a "gemini-3.5-flash-lite",
+# comenta api_base_url y descomenta api_key_env: "GEMINI_API_KEY".
+id: web-agent-hunter
+description: "Analiza reconocimiento adaptativo HTTP/Cloudflare, hits en canarios e intentos OWASP"
+runner: llm_api
+provider: open_ai_compatible
+model: "daredevil-demo-agent-v1"
+api_base_url: "http://127.0.0.1:11435/v1"
+# api_key_env: "GEMINI_API_KEY"
+timeout_secs: 30
+max_turns: 4
+max_actions: 3
+max_ttl_secs: 3600
+max_cost_usd: 0.03
+autonomy: guarded
+escalation_confidence_threshold: 70
+allowed_tools:
+  - query_ip_events
+  - search_defense_playbook
+  - enable_tarpit
+  - challenge_ip
+  - temp_ban_ip
+  - submit_verdict

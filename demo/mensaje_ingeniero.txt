@@ -1,0 +1,7 @@
+Le adelanto este diagrama de 1 página con el flujo del proyecto integrando Wazuh:
+
+En resumen, Wazuh y un monitor ligero en Rust vigilan el servidor 24/7 sin gastar IA: Wazuh detecta en los logs intentos de explotación, fuerza bruta y cambios en archivos (alerts.json), mientras el monitor en Rust detecta las huellas típicas de un atacante con IA (reconocimiento adaptativo rápido sobre múltiples rutas, payloads con Prompt Injection y toques a rutas trampa/canarios como /.env donde además lo frena con un tarpit).
+
+Cuando cualquiera de los dos dispara una alerta, el sistema hace tracking por IP real y agrupa ráfagas en un solo incidente (100 -> 1). Solo entonces libera un agente IA defensivo efímero (con permisos acotados por MCP, sin acceso a root) que analiza el incidente y propone un bloqueo temporal reversible. Antes de ejecutarse, un Policy Engine determinista valida la acción para evitar Prompt Injection o bloqueos accidentales, y todo queda auditado en SQLite y Wazuh.
+
+Ya tengo también la demo lista con Kali Linux atacando en vivo para mostrársela rápido cuando usted me indique. ¡Gracias ingeniero!

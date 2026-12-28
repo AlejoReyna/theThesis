@@ -1,0 +1,31 @@
+[package]
+name = "daredevil"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+clap.workspace = true
+chrono.workspace = true
+dd-broker = { path = "../../crates/dd-broker" }
+dd-collectors = { path = "../../crates/dd-collectors" }
+dd-dispatcher = { path = "../../crates/dd-dispatcher" }
+dd-domain = { path = "../../crates/dd-domain" }
+dd-notifiers = { path = "../../crates/dd-notifiers" }
+dd-storage = { path = "../../crates/dd-storage" }
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true

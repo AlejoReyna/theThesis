@@ -1,0 +1,12 @@
+rules:
+  - id: ssh_brute_force
+    name: "SSH Brute Force"
+    enabled: true
+    surface: auth
+    severity: high
+    cooldown_secs: 600
+    dispatch_agent: "host-responder"
+    match_rule:
+      type: ssh_brute_force
+      window_secs: 120
+      min_failures: 6

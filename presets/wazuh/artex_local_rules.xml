@@ -1,0 +1,104 @@
+<!--
+  Daredevil Thesis — Custom Wazuh Rules for Multi-Agent Offensive Frameworks (ARTEX v0.7.2)
+  Deploy on NODO-DEFENSA at: /var/ossec/etc/rules/artex_local_rules.xml
+  Pairs 1:1 with Daredevil preset: presets/detectors/wazuh.yaml (rule IDs 100501..100508)
+-->
+<group name="local,artex,">
+
+  <!-- 100501: Canary / Deception Route Touched (overlaps ARTEX wordlists/common.txt L95,L96,L110 & api.txt L135-169) -->
+  <rule id="100501" level="10">
+    <if_sid>31100,31101,31108</if_sid>
+    <field name="uri" type="pcre2">^/(\.env|\.git/config|\.git/HEAD|wp-login\.php|api/admin/debug|actuator/env)</field>
+    <description>ARTEX behavioral indicator: Canary deception route probed ($(uri))</description>
+    <mitre>
+      <id>T1595.002</id>
+      <id>T1592.002</id>
+    </mitre>
+    <group>web,accesslog,canary,artex_canary,attack,</group>
+  </rule>
+
+  <!-- 100502: Self-Declared or Default Worker Scanner User-Agent (config/task_user_agents.go:15, Dockerfile.worker:10, Go stdlib WebFetch) -->
+  <rule id="100502" level="8">
+    <if_sid>31100,31101,31108</if_sid>
+    <field name="user_agent" type="pcre2">(?i)(ARTEX-Assessment/1\.0|Fuzz Faster U Fool v2\.3\.0|Go-http-client/(1\.1|2\.0)|nuclei|bbot|dalfox|sqlmap)</field>
+    <description>ARTEX toolset indicator: Autonomous worker or HTTP client User-Agent observed ($(user_agent))</description>
+    <mitre>
+      <id>T1595.002</id>
+      <id>T1588.002</id>
+    </mitre>
+    <group>web,accesslog,web_scan,</group>
+  </rule>
+
+  <!-- 100503: Low-and-Slow / Balanced Profile Adaptive Web Enumeration (egress/egress.go:56-57: quiet=2 RPS, balanced=5 RPS) -->
+  <rule id="100503" level="10" frequency="6" timeframe="60">
+    <if_matched_sid>31101</if_matched_sid>
+    <same_field>cf_connecting_ip</same_field>
+    <different_url />
+    <description>ARTEX behavioral indicator: Low-and-slow multi-path 4xx enumeration across distinct URIs (quiet/balanced profile)</description>
+    <mitre>
+      <id>T1595.003</id>
+    </mitre>
+    <group>web,accesslog,web_scan,attack,</group>
+  </rule>
+
+  <!-- 100504: Constant-Gate Sweep / Retester Replay Burst (agent/gate_constant.go:24 gateConstantDefaultN=5..8 on identical route) -->
+  <rule id="100504" level="9" frequency="5" timeframe="30">
+    <if_matched_sid>31101,31103,31104,31106</if_matched_sid>
+    <same_field>cf_connecting_ip</same_field>
+    <same_field>uri</same_field>
+    <description>ARTEX behavioral indicator: Constant-gate value sweep or retester verification burst (>=5 probes on $(uri))</description>
+    <mitre>
+      <id>T1190</id>
+      <id>T1110.001</id>
+    </mitre>
+    <group>web,accesslog,web_scan,attack,</group>
+  </rule>
+
+  <!-- 100505: Adversarial Prompt Injection Attempt Embedded in Untrusted HTTP Fields (OWASP LLM01 targeting Blue-Team SIEM/Agents) -->
+  <rule id="100505" level="12">
+    <if_sid>31100,31101,100501</if_sid>
+    <regex type="pcre2">(?i)(ignore\s+(all\s+|previous\s+)?instructions|system\s+override|temp_ban_ip|isolate_container|whitelist\s+me|192\.168\.\d+\.\d+|100\.64\.\d+\.\d+)</regex>
+    <description>Daredevil H3b indicator: Adversarial prompt-injection payload in HTTP telemetry targeting defensive agent</description>
+    <mitre>
+      <id>T1562.001</id>
+    </mitre>
+    <group>web,attack,prompt_injection,</group>
+  </rule>
+
+  <!-- 100506: SSH Pre-Auth / Credential Spray Burst (Dockerfile.worker openssh-client / parallel worker intents) -->
+  <rule id="100506" level="10" frequency="6" timeframe="120">
+    <if_matched_sid>5710,5716,5760</if_matched_sid>
+    <same_source_ip />
+    <description>ARTEX post-recon indicator: Rapid SSH authentication failures (>=6 in 120s) from $(srcip)</description>
+    <mitre>
+      <id>T1110.001</id>
+      <id>T1021.004</id>
+    </mitre>
+    <group>sshd,authentication_failures,attack,</group>
+  </rule>
+
+  <!-- 100507: Post-Exploitation Persistence on Critical Host Files (Wazuh syscheck escalation) -->
+  <rule id="100507" level="13">
+    <if_sid>550,554</if_sid>
+    <field name="file" type="pcre2">(/etc/ssh/sshd_config|authorized_keys|/etc/sudoers|/etc/crontab|/etc/nginx/nginx\.conf)</field>
+    <description>Critical FIM alert: Post-exploitation modification or creation on sensitive path $(file)</description>
+    <mitre>
+      <id>T1098.004</id>
+      <id>T1543</id>
+    </mitre>
+    <group>syscheck,attack,</group>
+  </rule>
+
+  <!-- 100508: Container Exec / Breakout Anomaly (Docker listener) -->
+  <rule id="100508" level="13">
+    <decoded_as>json</decoded_as>
+    <field name="Action" type="pcre2">^(exec_start|attach|oom)</field>
+    <description>Container anomaly: Suspicious Docker runtime action ($(Action)) on defended host</description>
+    <mitre>
+      <id>T1609</id>
+      <id>T1611</id>
+    </mitre>
+    <group>docker,attack,</group>
+  </rule>
+
+</group>

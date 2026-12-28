@@ -1,0 +1,20 @@
+Asunto: Re: Solicitud de asesoría para Estancia de Investigación (Enero–Junio 2027) — Documentos adjuntos
+
+Estimado Dr. José Luis Cantú Mata,
+
+Muchas gracias por su pronta respuesta y disposición.
+
+Le comparto adjuntos los documentos correspondientes a la inscripción de la Estancia de Investigación (semestre Enero – Junio 2027, modalidad Tesis):
+
+1. Anteproyecto de Investigación (PDF): "Diseño y Evaluación de una Arquitectura de Programación Agéntica Defensiva con Separación de Privilegios para Contener Ataques Autónomos Multi-Agente Tipo ARTEX en Servidores VPS e Infraestructura en la Nube" (Daredevil), incluyendo antecedentes, definición del problema, hipótesis y métricas cuantitativas, objetivos, contribución, diagrama de flujo del sistema y cronograma tentativo de 16 semanas.
+2. Formato Propuesta de Estancia de Investigación (adjunto tanto en Word editable como en PDF): ya llenado con mis datos y el título del proyecto. De acuerdo con los lineamientos de la convocatoria, únicamente requiere la firma del estudiante y del asesor (las firmas de VoBo institucionales no se llenan en esta etapa), además de su número de empleado y el horario/lugar que usted considere conveniente para nuestras sesiones.
+
+Asimismo, si gusta revisar el prototipo en funcionamiento, ya cuento con una demostración local lista (ataques simulados desde Kali Linux y contención en tiempo real) que con gusto puedo mostrarle en una breve sesión presencial o virtual cuando usted me indique.
+
+Quedo atento a cualquier observación o ajuste que considere pertinente. Muchas gracias nuevamente por su apoyo.
+
+Saludos cordiales,
+
+Alexis Alberto Reyna Sánchez
+Matrícula: 1851265
+Ingeniería en Tecnología de Software (ITS) — FIME, UANL

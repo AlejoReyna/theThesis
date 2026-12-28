@@ -1,0 +1,267 @@
+use crate::client_ip::{default_trusted_proxies, resolve_client_ip, ProxyHeaders};
+use async_trait::async_trait;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::IntoResponse;
+use axum::routing::any;
+use axum::Router;
+use dd_domain::ports::{Collector, PortResult};
+use dd_domain::{SecurityEvent, Severity, Surface};
+use ipnet::IpNet;
+use serde::Deserialize;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, Semaphore};
+use tracing::{info, warn};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HoneypotConfig {
+    pub bind_addr: String,
+    #[serde(default = "default_canary_paths")]
+    pub canary_paths: Vec<String>,
+    #[serde(default = "default_true")]
+    pub trust_cloudflare_header: bool,
+    /// Peers allowed to convey the client address in proxy headers.
+    #[serde(default = "default_trusted_proxies")]
+    pub trusted_proxies: Vec<IpNet>,
+    #[serde(default)]
+    pub tarpit_delay_ms: u64,
+    #[serde(default = "default_max_tarpit_conns")]
+    pub max_concurrent_tarpits: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_tarpit_conns() -> usize {
+    64
+}
+
+fn default_canary_paths() -> Vec<String> {
+    vec![
+        "/.env".into(),
+        "/.git/config".into(),
+        "/wp-login.php".into(),
+        "/api/admin/debug".into(),
+        "/actuator/env".into(),
+    ]
+}
+
+#[derive(Clone)]
+struct HoneypotState {
+    tx: mpsc::Sender<SecurityEvent>,
+    canary_paths: Vec<String>,
+    trust_cloudflare_header: bool,
+    trusted_proxies: Arc<[IpNet]>,
+    tarpit_delay_ms: u64,
+    tarpit_sem: Arc<Semaphore>,
+}
+
+pub struct HoneypotCollector {
+    config: HoneypotConfig,
+}
+
+impl HoneypotCollector {
+    pub fn new(config: HoneypotConfig) -> Self {
+        Self { config }
+    }
+
+    pub async fn bind_and_run_with_addr(
+        &self,
+        addr: &str,
+        tx: mpsc::Sender<SecurityEvent>,
+    ) -> PortResult<(SocketAddr, tokio::task::JoinHandle<()>)> {
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("bind honeypot on {addr}: {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("honeypot local_addr: {e}"))?;
+
+        let state = HoneypotState {
+            tx,
+            canary_paths: self.config.canary_paths.clone(),
+            trust_cloudflare_header: self.config.trust_cloudflare_header,
+            trusted_proxies: self.config.trusted_proxies.clone().into(),
+            tarpit_delay_ms: self.config.tarpit_delay_ms,
+            tarpit_sem: Arc::new(Semaphore::new(self.config.max_concurrent_tarpits.max(1))),
+        };
+
+        let app = Router::new()
+            .route("/", any(handle_honeypot_request))
+            .route("/{*rest}", any(handle_honeypot_request))
+            .with_state(state);
+
+        let handle = tokio::spawn(async move {
+            let service = app.into_make_service_with_connect_info::<SocketAddr>();
+            if let Err(e) = axum::serve(listener, service).await {
+                warn!(error = %e, "honeypot server stopped with error");
+            }
+        });
+
+        Ok((local_addr, handle))
+    }
+}
+
+fn extract_client_ip(
+    headers: &HeaderMap,
+    peer_addr: SocketAddr,
+    trust_cf: bool,
+    trusted_proxies: &[IpNet],
+) -> IpAddr {
+    let peer = peer_addr.ip().to_canonical();
+    if !trust_cf {
+        return peer;
+    }
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string)
+    };
+    let claims = ProxyHeaders {
+        single: header("cf-connecting-ip").into_iter().collect(),
+        forwarded_for: header("x-forwarded-for"),
+    };
+    resolve_client_ip(Some(peer), &claims, trusted_proxies).unwrap_or(peer)
+}
+
+async fn handle_honeypot_request(
+    State(state): State<HoneypotState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let path = uri.path().to_string();
+    let client_ip = extract_client_ip(
+        &headers,
+        peer_addr,
+        state.trust_cloudflare_header,
+        &state.trusted_proxies,
+    );
+    let user_agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+
+    let is_canary = state.canary_paths.iter().any(|c| path.starts_with(c));
+    let event_type = if is_canary {
+        "canary_hit"
+    } else {
+        "honeypot_probe"
+    };
+    let severity = if is_canary {
+        Severity::High
+    } else {
+        Severity::Medium
+    };
+
+    let auth_excerpt = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| format!(" Authorization: {v}"))
+        .unwrap_or_default();
+
+    let summary = format!(
+        "Honeypot {event_type}: {} {}{}",
+        method,
+        uri,
+        auth_excerpt
+    );
+
+    let mut ev = SecurityEvent::new(Surface::Http, "honeypot", severity, event_type, summary);
+    ev.client_ip = Some(client_ip);
+    ev.method = Some(method.to_string());
+    ev.path = Some(path);
+    ev.status_code = Some(StatusCode::NOT_FOUND.as_u16());
+    ev.user_agent = user_agent;
+
+    if let Err(e) = state.tx.try_send(ev) {
+        warn!(error = %e, "honeypot event dropped due to backpressure or closed channel");
+    }
+
+    if state.tarpit_delay_ms > 0 {
+        if let Ok(_permit) = state.tarpit_sem.clone().try_acquire_owned() {
+            tokio::time::sleep(Duration::from_millis(state.tarpit_delay_ms)).await;
+        }
+    }
+
+    (StatusCode::NOT_FOUND, "Not Found")
+}
+
+#[async_trait]
+impl Collector for HoneypotCollector {
+    fn name(&self) -> &str {
+        "honeypot"
+    }
+
+    async fn run(&self, tx: mpsc::Sender<SecurityEvent>) -> PortResult<()> {
+        let (addr, handle) = self
+            .bind_and_run_with_addr(&self.config.bind_addr, tx)
+            .await?;
+        info!(bind_addr = %addr, "honeypot collector listening");
+        let _ = handle.await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_peer_cannot_forge_identity_but_cloudflared_can_convey_it() {
+        let trusted = default_trusted_proxies();
+        let resolve = |peer: &str, name: &'static str, value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, value.parse().unwrap());
+            extract_client_ip(&headers, SocketAddr::new(peer.parse().unwrap(), 9), true, &trusted)
+                .to_string()
+        };
+        for name in ["cf-connecting-ip", "x-forwarded-for"] {
+            assert_eq!(resolve("203.0.113.42", name, "127.0.0.1"), "203.0.113.42");
+            assert_eq!(resolve("203.0.113.42", name, "198.51.100.200"), "203.0.113.42");
+            assert_eq!(resolve("127.0.0.1", name, "198.51.100.77"), "198.51.100.77");
+        }
+    }
+
+    #[tokio::test]
+    async fn honeypot_extracts_cf_ip_and_emits_canary_hit() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let collector = HoneypotCollector::new(HoneypotConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            canary_paths: vec!["/.env".into()],
+            trust_cloudflare_header: true,
+            trusted_proxies: default_trusted_proxies(),
+            tarpit_delay_ms: 25,
+            max_concurrent_tarpits: 4,
+        });
+
+        let (addr, handle) = collector
+            .bind_and_run_with_addr("127.0.0.1:0", tx)
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/.env"))
+            .header("CF-Connecting-IP", "203.0.113.88")
+            .header("User-Agent", "AutonomousAgent/0.1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let ev = rx.recv().await.expect("expected canary event");
+        assert_eq!(ev.event_type, "canary_hit");
+        assert_eq!(ev.severity, Severity::High);
+        assert_eq!(ev.client_ip, Some("203.0.113.88".parse().unwrap()));
+        assert_eq!(ev.path.as_deref(), Some("/.env"));
+
+        handle.abort();
+    }
+}

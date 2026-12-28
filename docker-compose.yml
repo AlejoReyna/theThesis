@@ -1,0 +1,25 @@
+services:
+  daredevil:
+    build:
+      context: .
+      target: daredevil
+    container_name: daredevil-sentinel
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    ports:
+      # Honeypot local para enrutar rutas canario desde Cloudflare Tunnel / reverse proxy
+      - "127.0.0.1:8787:8787"
+      # MCP Action Broker local (nunca exponer a internet)
+      - "127.0.0.1:8788:8788"
+    volumes:
+      - ./config:/etc/daredevil:ro
+      - ./data:/etc/daredevil/data
+    env_file:
+      - .env
+    command: ["run", "--config", "/etc/daredevil/daredevil.yaml"]

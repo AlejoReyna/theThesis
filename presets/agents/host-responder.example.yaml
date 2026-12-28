@@ -1,0 +1,21 @@
+# Manifiesto compartible de agente Blue Team (Tier 1: fuerza bruta SSH y eventos de autenticación)
+# Para que el bloqueo alcance a SSH, actuators.default_edge debe ser "nftables": Cloudflare solo filtra tráfico web.
+id: host-responder
+description: "Analiza fuerza bruta SSH y contiene la IP de origen con un bloqueo temporal"
+runner: llm_api
+provider: gemini
+model: "gemini-3.5-flash-lite"
+api_key_env: "GEMINI_API_KEY"
+timeout_secs: 45
+max_turns: 4
+max_actions: 2
+max_ttl_secs: 3600
+max_cost_usd: 0.03
+autonomy: guarded
+escalation_agent: "deep-investigator"
+escalation_confidence_threshold: 70
+allowed_tools:
+  - query_ip_events
+  - search_defense_playbook
+  - temp_ban_ip
+  - submit_verdict

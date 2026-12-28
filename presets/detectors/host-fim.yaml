@@ -1,0 +1,24 @@
+rules:
+  - id: fim_critical_change
+    name: "Critical File Integrity Change"
+    enabled: true
+    surface: fim
+    severity: critical
+    cooldown_secs: 60
+    dispatch_agent: "deep-investigator"
+    match_rule:
+      type: fim_change
+
+  - id: docker_suspicious_exec
+    name: "Suspicious Docker Exec or Attach"
+    enabled: true
+    surface: host
+    severity: critical
+    cooldown_secs: 120
+    dispatch_agent: "deep-investigator"
+    match_rule:
+      type: host_anomaly
+      event_types:
+        - "docker_exec_start"
+        - "docker_attach"
+        - "docker_oom"

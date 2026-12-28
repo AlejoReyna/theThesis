@@ -1,0 +1,10 @@
+rules:
+  - id: canary_hit
+    name: "Canary Route Touched"
+    enabled: true
+    surface: http
+    severity: high
+    cooldown_secs: 300
+    dispatch_agent: "web-agent-hunter"
+    match_rule:
+      type: canary_hit
