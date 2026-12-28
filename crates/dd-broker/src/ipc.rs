@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use dd_domain::ports::{Actuator, PortResult};
+use dd_domain::ports::{Actuator, ActuatorOutcome, PortResult};
 use dd_domain::{ActionCommand, PolicyDecision, PolicyEngine};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -29,7 +29,7 @@ pub enum ActuatordRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActuatordResponse {
     pub ok: bool,
-    pub external_ref: Option<String>,
+    pub outcome: Option<ActuatorOutcome>,
     pub error: Option<String>,
 }
 
@@ -87,7 +87,7 @@ impl Actuator for UnixSocketActuator {
         &self.actuator_name
     }
 
-    async fn execute(&self, command: &ActionCommand) -> PortResult<Option<String>> {
+    async fn execute(&self, command: &ActionCommand) -> PortResult<ActuatorOutcome> {
         let resp = self
             .send_request(&ActuatordRequest::Execute {
                 auth_secret: self.auth_secret.clone(),
@@ -97,7 +97,8 @@ impl Actuator for UnixSocketActuator {
             .await?;
 
         if resp.ok {
-            Ok(resp.external_ref)
+            resp.outcome
+                .ok_or_else(|| "actuatord response missing actuator outcome".to_string())
         } else {
             Err(resp
                 .error
@@ -186,7 +187,7 @@ async fn handle_ipc_conn(
     let resp = match serde_json::from_str::<ActuatordRequest>(line.trim()) {
         Err(e) => ActuatordResponse {
             ok: false,
-            external_ref: None,
+            outcome: None,
             error: Some(format!("invalid request json: {e}")),
         },
         Ok(ActuatordRequest::Execute {
@@ -197,33 +198,33 @@ async fn handle_ipc_conn(
             if !constant_time_eq(&auth_secret, expected_secret) {
                 ActuatordResponse {
                     ok: false,
-                    external_ref: None,
+                    outcome: None,
                     error: Some("unauthorized ipc secret".into()),
                 }
             } else if let PolicyDecision::Deny { reason } = policy.evaluate(&command) {
                 // Double Barrier: actuatord never executes against immutable allowlist / bounds
                 ActuatordResponse {
                     ok: false,
-                    external_ref: None,
+                    outcome: None,
                     error: Some(format!("actuatord double-barrier denied: {reason}")),
                 }
             } else if let Some(act) = actuators.get(&actuator) {
                 match act.execute(&command).await {
-                    Ok(ext) => ActuatordResponse {
+                    Ok(outcome) => ActuatordResponse {
                         ok: true,
-                        external_ref: ext,
+                        outcome: Some(outcome),
                         error: None,
                     },
                     Err(e) => ActuatordResponse {
                         ok: false,
-                        external_ref: None,
+                        outcome: None,
                         error: Some(e),
                     },
                 }
             } else {
                 ActuatordResponse {
                     ok: false,
-                    external_ref: None,
+                    outcome: None,
                     error: Some(format!("unknown actuator '{actuator}'")),
                 }
             }
@@ -237,26 +238,26 @@ async fn handle_ipc_conn(
             if !constant_time_eq(&auth_secret, expected_secret) {
                 ActuatordResponse {
                     ok: false,
-                    external_ref: None,
+                    outcome: None,
                     error: Some("unauthorized ipc secret".into()),
                 }
             } else if let Some(act) = actuators.get(&actuator) {
                 match act.revert(&target, external_ref.as_deref()).await {
                     Ok(()) => ActuatordResponse {
                         ok: true,
-                        external_ref: None,
+                        outcome: None,
                         error: None,
                     },
                     Err(e) => ActuatordResponse {
                         ok: false,
-                        external_ref: None,
+                        outcome: None,
                         error: Some(e),
                     },
                 }
             } else {
                 ActuatordResponse {
                     ok: false,
-                    external_ref: None,
+                    outcome: None,
                     error: Some(format!("unknown actuator '{actuator}'")),
                 }
             }
@@ -307,7 +308,7 @@ mod tests {
             .unwrap();
 
         let client = UnixSocketActuator::new("nftables", &sock_path, "ipc-secret-123");
-        let ext = client
+        let outcome = client
             .execute(&ActionCommand::TempBanIp {
                 ip: "203.0.113.5".parse().unwrap(),
                 ttl_secs: 300,
@@ -315,8 +316,16 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(ext.as_deref(), Some("nft-dry:203.0.113.5"));
-        client.revert("203.0.113.5", ext.as_deref()).await.unwrap();
+        assert_eq!(
+            outcome,
+            ActuatorOutcome::Simulated {
+                external_ref: Some("nft-dry:203.0.113.5".into()),
+            }
+        );
+        client
+            .revert("203.0.113.5", outcome.external_ref())
+            .await
+            .unwrap();
 
         // Double Barrier rejects allowlisted IP even directly over IPC
         let barrier_err = client

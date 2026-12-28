@@ -1,6 +1,6 @@
 use crate::knowledge::KnowledgeBase;
 use chrono::{DateTime, Duration, Utc};
-use dd_domain::ports::{Actuator, AuditEntry, MitigationRecord, StateStore};
+use dd_domain::ports::{Actuator, ActuatorOutcome, AuditEntry, MitigationRecord, StateStore};
 use dd_domain::{
     ActionCommand, CapabilityToken, IncidentState, PolicyDecision, PolicyEngine, Redactor,
 };
@@ -143,6 +143,11 @@ pub enum ToolCallOutcome {
         actuator: String,
         external_ref: Option<String>,
         expires_at: DateTime<Utc>,
+    },
+    Simulated {
+        actuator: String,
+        target: String,
+        external_ref: Option<String>,
     },
     Observed {
         reason: String,
@@ -461,7 +466,7 @@ impl BrokerEngine {
                     format!("no actuator registered for '{actuator_key}'")
                 })?;
 
-                let external_ref = actuator.execute(&cmd).await?;
+                let actuator_outcome = actuator.execute(&cmd).await?;
                 let ttl_secs = cmd
                     .ttl_secs()
                     .unwrap_or_else(|| self.policy.config().max_ban_ttl_secs);
@@ -473,41 +478,68 @@ impl BrokerEngine {
                         _ => "unknown".to_string(),
                     });
 
-                let mitigation = MitigationRecord {
-                    id: Uuid::new_v4(),
-                    incident_id: cap.incident_id,
-                    actuator: actuator.name().to_string(),
-                    action: cmd.clone(),
-                    target,
-                    created_at: now,
-                    expires_at: now + Duration::seconds(ttl_secs as i64),
-                    status: "active".to_string(),
-                    external_ref: external_ref.clone(),
-                };
-                self.store.record_mitigation(&mitigation).await?;
+                match actuator_outcome {
+                    ActuatorOutcome::Simulated { external_ref } => {
+                        // Dry-run never reached the kernel or runtime: audit it, but do not persist
+                        // an active mitigation the reconciler would later try to remove.
+                        self.audit(
+                            Some(cap.incident_id),
+                            "broker",
+                            "action_simulated",
+                            json!({
+                                "simulated": true,
+                                "actuator": actuator.name(),
+                                "target": target,
+                                "external_ref": external_ref,
+                                "command": cmd,
+                            }),
+                        )
+                        .await?;
 
-                self.move_incident(cap.incident_id, IncidentState::Mitigated).await;
+                        Ok(ToolCallOutcome::Simulated {
+                            actuator: actuator.name().to_string(),
+                            target,
+                            external_ref,
+                        })
+                    }
+                    ActuatorOutcome::Applied { external_ref } => {
+                        let mitigation = MitigationRecord {
+                            id: Uuid::new_v4(),
+                            incident_id: cap.incident_id,
+                            actuator: actuator.name().to_string(),
+                            action: cmd.clone(),
+                            target,
+                            created_at: now,
+                            expires_at: now + Duration::seconds(ttl_secs as i64),
+                            status: "active".to_string(),
+                            external_ref: external_ref.clone(),
+                        };
+                        self.store.record_mitigation(&mitigation).await?;
 
-                self.audit(
-                    Some(cap.incident_id),
-                    "broker",
-                    "action_executed",
-                    json!({
-                        "mitigation_id": mitigation.id,
-                        "actuator": mitigation.actuator,
-                        "external_ref": external_ref,
-                        "expires_at": mitigation.expires_at,
-                        "command": cmd,
-                    }),
-                )
-                .await?;
+                        self.move_incident(cap.incident_id, IncidentState::Mitigated).await;
 
-                Ok(ToolCallOutcome::Executed {
-                    mitigation_id: mitigation.id,
-                    actuator: mitigation.actuator,
-                    external_ref: mitigation.external_ref,
-                    expires_at: mitigation.expires_at,
-                })
+                        self.audit(
+                            Some(cap.incident_id),
+                            "broker",
+                            "action_executed",
+                            json!({
+                                "mitigation_id": mitigation.id,
+                                "actuator": mitigation.actuator,
+                                "external_ref": external_ref,
+                                "expires_at": mitigation.expires_at,
+                                "command": cmd,
+                            }),
+                        )
+                        .await?;
+
+                        Ok(ToolCallOutcome::Executed {
+                            mitigation_id: mitigation.id,
+                            actuator: mitigation.actuator,
+                            external_ref: mitigation.external_ref,
+                            expires_at: mitigation.expires_at,
+                        })
+                    }
+                }
             }
         }
     }
@@ -592,5 +624,149 @@ fn parse_action_command(tool_name: &str, args: &Value) -> Result<ActionCommand, 
             reason: Redactor::sanitize_str(&req_str(args, "reason")?),
         }),
         _ => Err(format!("unsupported defensive tool '{tool_name}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actuators::{MockActuator, NftablesActuator, NftablesConfig};
+    use crate::reconciler::MitigationReconciler;
+    use dd_domain::ports::StateStore;
+    use dd_domain::{AutonomyMode, Incident, PolicyConfig, SecurityEvent, Severity, Surface};
+    use dd_storage::SqliteStore;
+
+    async fn engine_with(
+        actuator_name: &str,
+        actuator: Arc<dyn Actuator>,
+    ) -> (BrokerEngine, Arc<SqliteStore>, Uuid, String) {
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let ip: IpAddr = "198.51.100.42".parse().unwrap();
+        let mut ev = SecurityEvent::new(Surface::Auth, "ssh", Severity::High, "ssh_auth_failure", "fail");
+        ev.client_ip = Some(ip);
+        let inc = Incident::from_event("ssh_rule", Severity::High, "synthetic ssh", &ev);
+        store.insert_incident(&inc).await.unwrap();
+
+        let tokens = Arc::new(TokenStore::new());
+        let (secret, _) = tokens
+            .issue(
+                inc.id,
+                vec!["temp_ban_ip".into()],
+                vec![ip],
+                2,
+                1800,
+                Duration::seconds(60),
+            )
+            .unwrap();
+
+        let mut actuators = HashMap::new();
+        actuators.insert(actuator_name.to_string(), actuator);
+        let engine = BrokerEngine::new(
+            store.clone(),
+            PolicyEngine::new(PolicyConfig {
+                mode: AutonomyMode::Guarded,
+                ..Default::default()
+            }),
+            Arc::new(KnowledgeBase::default()),
+            tokens,
+            actuators,
+            actuator_name,
+        );
+        (engine, store, inc.id, secret)
+    }
+
+    #[tokio::test]
+    async fn dry_run_nftables_is_audited_as_simulated_and_not_counted() {
+        let nft = Arc::new(NftablesActuator::new(NftablesConfig::default()).unwrap());
+        let (engine, store, incident_id, secret) = engine_with("nftables", nft.clone()).await;
+
+        let outcome = engine
+            .call_tool(
+                &secret,
+                "temp_ban_ip",
+                json!({
+                    "ip": "198.51.100.42",
+                    "ttl_secs": 600,
+                    "reason": "synthetic dry-run"
+                }),
+            )
+            .await
+            .unwrap();
+
+        match outcome {
+            ToolCallOutcome::Simulated {
+                actuator,
+                target,
+                external_ref,
+            } => {
+                assert_eq!(actuator, "nftables");
+                assert_eq!(target, "198.51.100.42");
+                assert_eq!(external_ref.as_deref(), Some("nft-dry:198.51.100.42"));
+            }
+            other => panic!("expected simulated outcome, got {other:?}"),
+        }
+
+        assert!(store.list_active_mitigations(10).await.unwrap().is_empty());
+        assert!(store
+            .list_expired_mitigations(Utc::now() + Duration::hours(2))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_ne!(
+            store.get_incident(incident_id).await.unwrap().unwrap().state,
+            IncidentState::Mitigated
+        );
+
+        let audits = store.list_audit_entries(10).await.unwrap();
+        let simulated = audits
+            .iter()
+            .find(|a| a.event == "action_simulated")
+            .expect("dry-run must write a simulated audit entry");
+        assert!(simulated.details_json.contains("\"simulated\":true"));
+        assert!(!audits.iter().any(|a| a.event == "action_executed"));
+
+        let mut actuators = HashMap::new();
+        actuators.insert("nftables".into(), nft as Arc<dyn Actuator>);
+        let reconciler = MitigationReconciler::new(store, actuators);
+        assert_eq!(
+            reconciler
+                .reconcile_once(Utc::now() + Duration::hours(2))
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn applied_mock_actuator_is_recorded_as_executed_mitigation() {
+        let mock = Arc::new(MockActuator::new());
+        let (engine, store, incident_id, secret) = engine_with("mock", mock.clone()).await;
+
+        let outcome = engine
+            .call_tool(
+                &secret,
+                "temp_ban_ip",
+                json!({
+                    "ip": "198.51.100.42",
+                    "ttl_secs": 600,
+                    "reason": "synthetic applied"
+                }),
+            )
+            .await
+            .unwrap();
+
+        match outcome {
+            ToolCallOutcome::Executed { actuator, .. } => assert_eq!(actuator, "mock"),
+            other => panic!("expected executed outcome, got {other:?}"),
+        }
+        assert_eq!(mock.executed.lock().unwrap().len(), 1);
+        assert_eq!(store.list_active_mitigations(10).await.unwrap().len(), 1);
+        assert_eq!(
+            store.get_incident(incident_id).await.unwrap().unwrap().state,
+            IncidentState::Mitigated
+        );
+        let audits = store.list_audit_entries(10).await.unwrap();
+        assert!(audits.iter().any(|a| a.event == "action_executed"));
+        assert!(!audits.iter().any(|a| a.event == "action_simulated"));
     }
 }

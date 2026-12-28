@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use dd_domain::ports::{Actuator, PortResult};
+use dd_domain::ports::{Actuator, ActuatorOutcome, PortResult};
 use dd_domain::ActionCommand;
 use serde::Deserialize;
 use std::net::IpAddr;
@@ -65,7 +65,7 @@ impl Actuator for CloudflareActuator {
         "cloudflare"
     }
 
-    async fn execute(&self, command: &ActionCommand) -> PortResult<Option<String>> {
+    async fn execute(&self, command: &ActionCommand) -> PortResult<ActuatorOutcome> {
         let (ip, mode, reason) = match command {
             ActionCommand::TempBanIp { ip, reason, .. } => (*ip, "block", reason.as_str()),
             ActionCommand::ChallengeIp { ip, reason, .. } => {
@@ -120,7 +120,7 @@ impl Actuator for CloudflareActuator {
             .map(|r| r.id)
             .ok_or_else(|| "cloudflare response missing result.id".to_string())?;
 
-        Ok(Some(rule_id))
+        Ok(ActuatorOutcome::applied(Some(rule_id)))
     }
 
     async fn revert(&self, _target: &str, external_ref: Option<&str>) -> PortResult<()> {
@@ -222,15 +222,20 @@ mod tests {
         .unwrap();
 
         let ip: IpAddr = "203.0.113.55".parse().unwrap();
-        let ext_ref = actuator
+        let outcome = actuator
             .execute(&ActionCommand::TempBanIp {
                 ip,
                 ttl_secs: 600,
                 reason: "canary".into(),
             })
             .await
-            .unwrap()
             .unwrap();
+        let ext_ref = match outcome {
+            ActuatorOutcome::Applied { external_ref } => {
+                external_ref.expect("cloudflare applied outcome must carry a rule id")
+            }
+            other => panic!("expected applied cloudflare outcome, got {other:?}"),
+        };
         assert_eq!(ext_ref, "cf-rule-999");
 
         actuator

@@ -421,6 +421,9 @@ impl AgentDispatcher {
                 Some((mitigation_id, actuator)),
                 format!("Contención determinista: {tool} sobre {ip} por {ttl_secs} s."),
             ),
+            Ok(ToolCallOutcome::Simulated { .. }) => {
+                skip("la mitigación se simuló en dry-run y no se aplicó")
+            }
             Ok(ToolCallOutcome::Observed { reason } | ToolCallOutcome::AwaitingApproval { reason }) => {
                 skip(&reason)
             }
@@ -792,5 +795,92 @@ mod tests {
 
         assert_eq!(fallback_tool(Surface::Http, "cloudflare"), "challenge_ip");
         assert_eq!(fallback_tool(Surface::Http, "nftables"), "temp_ban_ip");
+    }
+
+    #[tokio::test]
+    async fn dry_run_dispatch_does_not_count_simulated_mitigations() {
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let nft = Arc::new(dd_broker::NftablesActuator::new(Default::default()).unwrap());
+        let notifier = Arc::new(CaptureNotifier::default());
+        let actuators: HashMap<String, Arc<dyn Actuator>> =
+            HashMap::from([("nftables".to_string(), nft as Arc<dyn Actuator>)]);
+        let broker = Arc::new(BrokerEngine::new(
+            store.clone(),
+            PolicyEngine::new(without_budget()),
+            Arc::new(KnowledgeBase::default()),
+            Arc::new(TokenStore::new()),
+            actuators,
+            "nftables",
+        ));
+        let manifest = AgentManifest {
+            id: "hunter".into(),
+            description: "test".into(),
+            runner: RunnerKind::LlmApi,
+            provider: LlmProvider::OpenAiCompatible,
+            model: "unreachable".into(),
+            fallback_model: None,
+            api_base_url: Some("http://127.0.0.1:1/v1".into()),
+            api_key_env: None,
+            cli_command: None,
+            timeout_secs: 5,
+            max_turns: 2,
+            max_actions: 2,
+            max_ttl_secs: 1800,
+            max_cost_usd: 0.05,
+            autonomy: None,
+            escalation_agent: None,
+            escalation_confidence_threshold: 70,
+            system_prompt: None,
+            allowed_tools: vec!["temp_ban_ip".into()],
+        };
+        let dispatcher = AgentDispatcher::new(
+            broker,
+            notifier.clone(),
+            HashMap::from([("hunter".into(), manifest)]),
+            "http://127.0.0.1:1/mcp",
+        )
+        .unwrap();
+
+        let mut ev = SecurityEvent::new(Surface::Auth, "ssh", Severity::High, "ssh_auth_failure", "fail");
+        ev.client_ip = Some("198.51.100.42".parse().unwrap());
+        let inc = Incident::from_event("ssh_rule", Severity::High, "synthetic", &ev);
+        store.insert_incident(&inc).await.unwrap();
+
+        let report = dispatcher.dispatch(inc.id, "hunter").await.unwrap();
+        assert!(report.degraded);
+        assert!(report.executed_mitigations.is_empty());
+        assert!(report.observed_only);
+        assert!(store.list_active_mitigations(10).await.unwrap().is_empty());
+        assert_ne!(
+            store.get_incident(inc.id).await.unwrap().unwrap().state,
+            IncidentState::Mitigated
+        );
+
+        let audits = store.list_audit_entries(20).await.unwrap();
+        let simulated = audits
+            .iter()
+            .find(|a| a.event == "action_simulated")
+            .expect("dry-run dispatch must audit a simulated action");
+        assert!(simulated.details_json.contains("simulated"));
+        assert!(!audits.iter().any(|a| a.event == "action_executed"));
+
+        let notes = notifier.0.lock().unwrap();
+        assert!(notes[0].body.contains("dry-run") || notes[0].body.contains("simuló"));
+        assert!(!notes[0].body.contains("Mitigaciones ejecutadas: 1"));
+    }
+
+    #[tokio::test]
+    async fn applied_fake_actuator_dispatch_counts_mitigation() {
+        let h = Harness::new(without_budget());
+        let id = h
+            .incident(Surface::Auth, Severity::High, Some("198.51.100.42"))
+            .await;
+        let report = h.dispatcher.dispatch(id, "hunter").await.unwrap();
+        assert_eq!(report.executed_mitigations.len(), 1);
+        assert_eq!(h.store.list_active_mitigations(10).await.unwrap().len(), 1);
+        assert_eq!(
+            h.store.get_incident(id).await.unwrap().unwrap().state,
+            IncidentState::Mitigated
+        );
     }
 }

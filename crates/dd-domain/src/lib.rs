@@ -15,4 +15,5 @@ pub use events::{SecurityEvent, Severity, Surface};
 pub use http_canon::{canonicalize_http_path, canonicalize_http_target};
 pub use incident::{Incident, IncidentDossier, IncidentState, Redactor, SanitizedEvidence};
 pub use policy::{AutonomyMode, PolicyConfig, PolicyDecision, PolicyEngine};
+pub use ports::ActuatorOutcome;
 pub use tarpit::TarpitRegistry;

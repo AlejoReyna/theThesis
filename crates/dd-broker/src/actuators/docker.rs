@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use dd_domain::ports::{Actuator, PortResult};
+use dd_domain::ports::{Actuator, ActuatorOutcome, PortResult};
 use dd_domain::ActionCommand;
 use serde::Deserialize;
 use tokio::process::Command;
@@ -76,7 +76,7 @@ impl Actuator for DockerActuator {
         "docker"
     }
 
-    async fn execute(&self, command: &ActionCommand) -> PortResult<Option<String>> {
+    async fn execute(&self, command: &ActionCommand) -> PortResult<ActuatorOutcome> {
         let container = match command {
             ActionCommand::IsolateContainer { container, .. } => container.as_str(),
             other => {
@@ -102,7 +102,9 @@ impl Actuator for DockerActuator {
         };
 
         if self.config.dry_run {
-            return Ok(Some(format!("docker-dry:{container}")));
+            return Ok(ActuatorOutcome::simulated(Some(format!(
+                "docker-dry:{container}"
+            ))));
         }
 
         let output = Command::new("docker")
@@ -116,7 +118,7 @@ impl Actuator for DockerActuator {
             return Err(format!("docker isolate failed: {err}"));
         }
 
-        Ok(Some(format!("docker:{container}")))
+        Ok(ActuatorOutcome::applied(Some(format!("docker:{container}"))))
     }
 
     async fn revert(&self, target: &str, _external_ref: Option<&str>) -> PortResult<()> {
@@ -171,15 +173,19 @@ mod tests {
             .await;
         assert!(bad.is_err());
 
-        let ext = act
+        let outcome = act
             .execute(&ActionCommand::IsolateContainer {
                 container: "api-web".into(),
                 reason: "exec_start".into(),
             })
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(ext, "docker-dry:api-web");
-        act.revert("api-web", Some(&ext)).await.unwrap();
+        assert_eq!(
+            outcome,
+            ActuatorOutcome::Simulated {
+                external_ref: Some("docker-dry:api-web".into()),
+            }
+        );
+        act.revert("api-web", outcome.external_ref()).await.unwrap();
     }
 }

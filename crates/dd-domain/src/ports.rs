@@ -77,6 +77,33 @@ pub struct AgentVerdict {
 
 pub type PortResult<T> = Result<T, String>;
 
+/// Result of a defensive actuator command. Dry-run must return [`ActuatorOutcome::Simulated`]
+/// so callers cannot treat a kernel-less action as applied containment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActuatorOutcome {
+    Applied { external_ref: Option<String> },
+    Simulated { external_ref: Option<String> },
+}
+
+impl ActuatorOutcome {
+    pub fn applied(external_ref: Option<String>) -> Self {
+        Self::Applied { external_ref }
+    }
+
+    pub fn simulated(external_ref: Option<String>) -> Self {
+        Self::Simulated { external_ref }
+    }
+
+    pub fn external_ref(&self) -> Option<&str> {
+        match self {
+            Self::Applied { external_ref } | Self::Simulated { external_ref } => {
+                external_ref.as_deref()
+            }
+        }
+    }
+}
+
 #[async_trait]
 pub trait Collector: Send + Sync {
     fn name(&self) -> &str;
@@ -139,7 +166,7 @@ pub trait Notifier: Send + Sync {
 #[async_trait]
 pub trait Actuator: Send + Sync {
     fn name(&self) -> &str;
-    async fn execute(&self, command: &ActionCommand) -> PortResult<Option<String>>;
+    async fn execute(&self, command: &ActionCommand) -> PortResult<ActuatorOutcome>;
     async fn revert(&self, target: &str, external_ref: Option<&str>) -> PortResult<()>;
 }
 
