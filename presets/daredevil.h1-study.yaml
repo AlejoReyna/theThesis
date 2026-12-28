@@ -1,0 +1,76 @@
+# H1 idle-study configuration: Daredevil without the Wazuh collector.
+# Runtime paths (sqlite, actuatord socket) may be relocated by
+# scripts/measure_h1_multiarch.sh for isolation; study settings stay intact.
+storage:
+  sqlite_path: "./data/daredevil.db"
+
+policies_file: "./policies.example.yaml"
+detectors_dir: "./detectors"
+knowledge_dir: "./knowledge"
+agents_dir: "./agents"
+
+broker:
+  enabled: true
+  bind_addr: "127.0.0.1:8788"
+
+actuators:
+  default_edge: "mock"
+  cloudflare:
+    enabled: false
+    api_token_env: "CLOUDFLARE_API_TOKEN"
+    zone_id: "your-cloudflare-zone-id"
+  actuatord:
+    enabled: true
+    socket_path: "/run/daredevil-actuatord.sock"
+    secret_env: "DAREDEVIL_IPC_SECRET"
+
+# trust_cloudflare_header solo se aplica si el peer directo es un proxy de confianza: redes privadas,
+# loopback, Tailscale y los rangos de Cloudflare. Para fijar otros, agrega al colector, por ejemplo:
+#   trusted_proxies: ["127.0.0.0/8", "172.18.0.0/16"]
+collectors:
+  honeypot:
+    enabled: true
+    bind_addr: "127.0.0.1:8787"
+    trust_cloudflare_header: true
+    tarpit_delay_ms: 1500
+    max_concurrent_tarpits: 32
+    canary_paths:
+      - "/.env"
+      - "/.git/config"
+      - "/wp-login.php"
+      - "/api/admin/debug"
+      - "/actuator/env"
+
+  http_log:
+    enabled: false
+    path: "/var/log/nginx/access.log"
+    trust_cloudflare_header: true
+    start_at_end: true
+    poll_interval_ms: 250
+
+  ssh_log:
+    enabled: false
+    path: "/var/log/auth.log"
+    start_at_end: true
+    poll_interval_ms: 500
+
+  fim:
+    enabled: false
+    poll_interval_secs: 30
+    watch_paths:
+      - "/etc/ssh/sshd_config"
+
+  docker_events:
+    enabled: false
+    watched_containers: []
+    alert_actions:
+      - "exec_start"
+      - "attach"
+      - "oom"
+
+notifiers:
+  console: true
+  telegram:
+    enabled: false
+    bot_token_env: "TELEGRAM_BOT_TOKEN"
+    chat_id_env: "TELEGRAM_CHAT_ID"
