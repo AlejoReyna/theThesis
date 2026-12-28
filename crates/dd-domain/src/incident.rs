@@ -272,6 +272,21 @@ impl Incident {
         Ok(())
     }
 
+    /// IP and container names attributed to this incident before any agent ran.
+    pub fn attributed_target(&self) -> crate::actions::IncidentTarget {
+        let mut containers = Vec::new();
+        if let Some(name) = self.dossier.indicators.get("container") {
+            let name = name.trim();
+            if !name.is_empty() {
+                containers.push(name.to_string());
+            }
+        }
+        crate::actions::IncidentTarget {
+            client_ip: self.client_ip,
+            containers,
+        }
+    }
+
     pub fn transition(&mut self, next: IncidentState) -> Result<(), DomainError> {
         if !self.state.can_transition_to(next) {
             return Err(DomainError::InvalidTransition {
@@ -393,5 +408,23 @@ mod tests {
         assert_eq!(inc.event_count, 31);
         assert_eq!(inc.dossier.samples.len(), MAX_EVIDENCE_SAMPLES);
         assert!(inc.dossier.samples.iter().all(|s| s.untrusted));
+    }
+
+    #[test]
+    fn attributed_target_reads_client_ip_and_container_indicator() {
+        let mut ev = SecurityEvent::new(
+            Surface::Host,
+            "docker_events",
+            Severity::Critical,
+            "docker_exec_start",
+            "exec",
+        );
+        ev.client_ip = Some("198.51.100.42".parse().unwrap());
+        ev.metadata
+            .insert("container".to_string(), "api-web".to_string());
+        let inc = Incident::from_event("docker_exec", Severity::Critical, "exec", &ev);
+        let target = inc.attributed_target();
+        assert_eq!(target.client_ip, ev.client_ip);
+        assert_eq!(target.containers, vec!["api-web".to_string()]);
     }
 }

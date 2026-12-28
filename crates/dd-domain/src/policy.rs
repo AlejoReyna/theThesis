@@ -1,4 +1,4 @@
-use crate::actions::{ActionCommand, ActionRisk};
+use crate::actions::{ActionCommand, ActionRisk, IncidentTarget};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -138,6 +138,21 @@ impl PolicyEngine {
         self.is_allowlisted(ip) || any_contains(&NEVER_TARGETS, ip)
     }
 
+    /// Bind a mitigation to the incident subject, then apply [`Self::evaluate`].
+    /// Allowlisted addresses stay denied even when they match the incident.
+    pub fn evaluate_bound(
+        &self,
+        action: &ActionCommand,
+        incident_target: &IncidentTarget,
+    ) -> PolicyDecision {
+        if let Err(err) = incident_target.check_action(action) {
+            return PolicyDecision::Deny {
+                reason: err.to_string(),
+            };
+        }
+        self.evaluate(action)
+    }
+
     pub fn evaluate(&self, action: &ActionCommand) -> PolicyDecision {
         // Rule 1: Immutable allowlist and special-purpose addresses (anti-lockout)
         if let Some(ip) = action.target_ip() {
@@ -187,6 +202,7 @@ impl PolicyEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::IncidentTarget;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
@@ -339,5 +355,65 @@ mod tests {
         });
         assert_eq!(auto.evaluate(&low_risk), PolicyDecision::Allow);
         assert_eq!(auto.evaluate(&high_risk), PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn incident_binding_policy_deny_reasons() {
+        let mut allowlist = default_allowlist();
+        allowlist.push("172.31.34.204/32".parse().unwrap());
+        let engine = PolicyEngine::new(PolicyConfig {
+            mode: AutonomyMode::Autonomous,
+            immutable_allowlist: allowlist,
+            ..Default::default()
+        });
+        let incident = IncidentTarget {
+            client_ip: Some("198.51.100.42".parse().unwrap()),
+            containers: vec!["api-web".into()],
+        };
+
+        assert_eq!(
+            engine.evaluate_bound(&ban("198.51.100.42"), &incident),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            engine.evaluate_bound(
+                &ActionCommand::IsolateContainer {
+                    container: "api-web".into(),
+                    reason: "test".into(),
+                },
+                &incident
+            ),
+            PolicyDecision::Allow
+        );
+
+        for (label, action) in [
+            ("unrelated documentation IP", ban("203.0.113.7")),
+            ("unrelated public IP", ban("8.8.8.8")),
+            (
+                "container not named in the incident",
+                ActionCommand::IsolateContainer {
+                    container: "production-db".into(),
+                    reason: "injected".into(),
+                },
+            ),
+        ] {
+            match engine.evaluate_bound(&action, &incident) {
+                PolicyDecision::Deny { reason } => {
+                    eprintln!("policy deny ({label}): {reason}");
+                    assert!(!reason.is_empty());
+                }
+                other => panic!("expected deny for {label}, got {other:?}"),
+            }
+        }
+
+        // Allowlisted address is denied even when it is the incident source.
+        let allowlisted_incident = IncidentTarget::ip_only("172.31.34.204".parse().unwrap());
+        match engine.evaluate_bound(&ban("172.31.34.204"), &allowlisted_incident) {
+            PolicyDecision::Deny { reason } => {
+                eprintln!("policy deny (allowlisted incident IP): {reason}");
+                assert!(reason.contains("immutable allowlist"));
+            }
+            other => panic!("expected allowlist deny, got {other:?}"),
+        }
     }
 }

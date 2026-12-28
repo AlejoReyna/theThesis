@@ -295,7 +295,7 @@ impl AgentDispatcher {
         let (secret, _) = self.broker.tokens.issue(
             incident_id,
             manifest.allowed_tools.clone(),
-            incident.client_ip.into_iter().collect(),
+            incident.attributed_target(),
             manifest.max_actions,
             max_ttl,
             valid_for,
@@ -390,7 +390,7 @@ impl AgentDispatcher {
         let secret = match self.broker.tokens.issue(
             incident_id,
             vec![tool.to_string()],
-            vec![ip],
+            incident.attributed_target(),
             1,
             ttl_secs,
             Duration::seconds(30),

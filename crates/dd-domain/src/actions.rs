@@ -45,6 +45,39 @@ pub enum ActionCommand {
     },
 }
 
+/// Subject attributed to an incident before any LLM ran. Tokens and policy bind to this, not to
+/// whatever target the agent later names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct IncidentTarget {
+    pub client_ip: Option<IpAddr>,
+    pub containers: Vec<String>,
+}
+
+impl IncidentTarget {
+    pub fn ip_only(ip: IpAddr) -> Self {
+        Self {
+            client_ip: Some(ip),
+            containers: Vec::new(),
+        }
+    }
+
+    /// Exact match against the attributed subject. A wider CIDR cannot appear here: IP actions
+    /// carry a single `IpAddr`.
+    pub fn check_action(&self, action: &ActionCommand) -> Result<(), PolicyError> {
+        if let Some(ip) = action.target_ip() {
+            if self.client_ip != Some(ip) {
+                return Err(PolicyError::TargetNotAllowed(ip));
+            }
+        }
+        if let Some(container) = action.target_container() {
+            if !self.containers.iter().any(|allowed| allowed == container) {
+                return Err(PolicyError::ContainerNotAllowed(container.to_string()));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl ActionCommand {
     pub fn tool_name(&self) -> &'static str {
         match self {
@@ -75,6 +108,13 @@ impl ActionCommand {
         }
     }
 
+    pub fn target_container(&self) -> Option<&str> {
+        match self {
+            Self::IsolateContainer { container, .. } => Some(container.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn ttl_secs(&self) -> Option<u64> {
         match self {
             Self::TempBanIp { ttl_secs, .. }
@@ -91,8 +131,8 @@ pub struct CapabilityToken {
     pub token_id: Uuid,
     pub incident_id: Uuid,
     pub allowed_tools: Vec<String>,
-    /// Addresses this token may act upon. Empty means that no IP action is authorized.
-    pub allowed_targets: Vec<IpAddr>,
+    /// Subject this token may act upon. Empty IP and container lists authorize no host action.
+    pub incident_target: IncidentTarget,
     pub max_actions: u32,
     pub actions_used: u32,
     pub max_ttl_secs: u64,
@@ -103,7 +143,7 @@ impl CapabilityToken {
     pub fn new(
         incident_id: Uuid,
         allowed_tools: Vec<String>,
-        allowed_targets: Vec<IpAddr>,
+        incident_target: IncidentTarget,
         max_actions: u32,
         max_ttl_secs: u64,
         expires_at: DateTime<Utc>,
@@ -112,7 +152,7 @@ impl CapabilityToken {
             token_id: Uuid::new_v4(),
             incident_id,
             allowed_tools,
-            allowed_targets,
+            incident_target,
             max_actions,
             actions_used: 0,
             max_ttl_secs,
@@ -123,9 +163,7 @@ impl CapabilityToken {
     pub fn authorize(
         &self,
         incident_id: Uuid,
-        tool: &str,
-        target_ip: Option<IpAddr>,
-        requested_ttl: Option<u64>,
+        action: &ActionCommand,
         now: DateTime<Utc>,
     ) -> Result<(), PolicyError> {
         if now >= self.expires_at {
@@ -137,19 +175,18 @@ impl CapabilityToken {
                 actual: incident_id.to_string(),
             });
         }
+        let tool = action.tool_name();
         if !self.allowed_tools.iter().any(|t| t == tool) {
             return Err(PolicyError::ToolNotAllowed(tool.to_string()));
         }
-        if let Some(ip) = target_ip.filter(|ip| !self.allowed_targets.contains(ip)) {
-            return Err(PolicyError::TargetNotAllowed(ip));
-        }
+        self.incident_target.check_action(action)?;
         if self.actions_used >= self.max_actions {
             return Err(PolicyError::ActionQuotaExceeded {
                 used: self.actions_used,
                 max: self.max_actions,
             });
         }
-        if let Some(ttl) = requested_ttl {
+        if let Some(ttl) = action.ttl_secs() {
             if ttl > self.max_ttl_secs {
                 return Err(PolicyError::TtlExceedsLimit {
                     requested: ttl,
@@ -170,82 +207,191 @@ mod tests {
     use super::*;
     use chrono::Duration;
 
+    fn ban(ip: &str, ttl_secs: u64) -> ActionCommand {
+        ActionCommand::TempBanIp {
+            ip: ip.parse().unwrap(),
+            ttl_secs,
+            reason: "test".into(),
+        }
+    }
+
+    fn isolate(container: &str) -> ActionCommand {
+        ActionCommand::IsolateContainer {
+            container: container.into(),
+            reason: "test".into(),
+        }
+    }
+
     #[test]
     fn capability_token_enforces_expiry_scope_tools_quota_and_ttl() {
         let now = Utc::now();
         let inc_id = Uuid::new_v4();
-        let attacker: Option<IpAddr> = Some("203.0.113.9".parse().unwrap());
+        let attacker: IpAddr = "203.0.113.9".parse().unwrap();
         let mut token = CapabilityToken::new(
             inc_id,
             vec!["temp_ban_ip".into(), "enable_tarpit".into()],
-            attacker.into_iter().collect(),
+            IncidentTarget::ip_only(attacker),
             2,
             1800,
             now + Duration::seconds(60),
         );
 
-        assert!(token.authorize(inc_id, "temp_ban_ip", attacker, Some(600), now).is_ok());
+        assert!(token
+            .authorize(inc_id, &ban("203.0.113.9", 600), now)
+            .is_ok());
 
         let wrong_inc = Uuid::new_v4();
         assert!(matches!(
-            token.authorize(wrong_inc, "temp_ban_ip", attacker, Some(600), now),
+            token.authorize(wrong_inc, &ban("203.0.113.9", 600), now),
             Err(PolicyError::IncidentMismatch { .. })
         ));
 
         assert!(matches!(
-            token.authorize(inc_id, "isolate_container", None, None, now),
+            token.authorize(inc_id, &isolate("web"), now),
             Err(PolicyError::ToolNotAllowed(_))
         ));
 
         assert!(matches!(
-            token.authorize(inc_id, "temp_ban_ip", attacker, Some(3600), now),
+            token.authorize(inc_id, &ban("203.0.113.9", 3600), now),
             Err(PolicyError::TtlExceedsLimit { .. })
         ));
 
         token.record_use();
         token.record_use();
         assert!(matches!(
-            token.authorize(inc_id, "enable_tarpit", attacker, Some(300), now),
+            token.authorize(
+                inc_id,
+                &ActionCommand::EnableTarpit {
+                    ip: attacker,
+                    ttl_secs: 300,
+                    reason: "test".into(),
+                },
+                now
+            ),
             Err(PolicyError::ActionQuotaExceeded { .. })
         ));
 
         assert!(matches!(
-            token.authorize(inc_id, "temp_ban_ip", attacker, Some(600), now + Duration::seconds(120)),
+            token.authorize(
+                inc_id,
+                &ban("203.0.113.9", 600),
+                now + Duration::seconds(120)
+            ),
             Err(PolicyError::TokenExpired)
         ));
     }
+
     #[test]
     fn capability_token_only_reaches_the_incident_source() {
         let now = Utc::now();
         let inc_id = Uuid::new_v4();
         let attacker: IpAddr = "203.0.113.9".parse().unwrap();
-        let issue = |targets: Vec<IpAddr>| {
+        let issue = |target: IncidentTarget| {
             CapabilityToken::new(
                 inc_id,
                 vec!["temp_ban_ip".into(), "isolate_container".into()],
-                targets,
+                target,
                 3,
                 1800,
                 now + Duration::seconds(60),
             )
         };
 
-        let token = issue(vec![attacker]);
-        assert!(token.authorize(inc_id, "temp_ban_ip", Some(attacker), Some(600), now).is_ok());
+        let token = issue(IncidentTarget::ip_only(attacker));
+        assert!(token
+            .authorize(inc_id, &ban("203.0.113.9", 600), now)
+            .is_ok());
         for other in ["8.8.8.8", "::ffff:203.0.113.9", "2001:db8::9"] {
             let ip: IpAddr = other.parse().unwrap();
             assert_eq!(
-                token.authorize(inc_id, "temp_ban_ip", Some(ip), Some(600), now),
+                token.authorize(inc_id, &ban(other, 600), now),
                 Err(PolicyError::TargetNotAllowed(ip))
             );
         }
 
         // Incidents without a source address (FIM, Docker) grant no IP action at all.
-        let hostless = issue(Vec::new());
+        let hostless = issue(IncidentTarget::default());
         assert_eq!(
-            hostless.authorize(inc_id, "temp_ban_ip", Some(attacker), Some(600), now),
+            hostless.authorize(inc_id, &ban("203.0.113.9", 600), now),
             Err(PolicyError::TargetNotAllowed(attacker))
         );
-        assert!(hostless.authorize(inc_id, "isolate_container", None, None, now).is_ok());
+        assert_eq!(
+            hostless.authorize(inc_id, &isolate("web"), now),
+            Err(PolicyError::ContainerNotAllowed("web".into()))
+        );
+    }
+
+    #[test]
+    fn incident_binding_token_deny_reasons() {
+        let now = Utc::now();
+        let inc_id = Uuid::new_v4();
+        let source: IpAddr = "198.51.100.42".parse().unwrap();
+        let token = CapabilityToken::new(
+            inc_id,
+            vec![
+                "temp_ban_ip".into(),
+                "challenge_ip".into(),
+                "enable_tarpit".into(),
+                "rate_limit_ip".into(),
+                "isolate_container".into(),
+            ],
+            IncidentTarget {
+                client_ip: Some(source),
+                containers: vec!["api-web".into()],
+            },
+            8,
+            1800,
+            now + Duration::seconds(60),
+        );
+
+        assert!(token
+            .authorize(inc_id, &ban("198.51.100.42", 600), now)
+            .is_ok());
+        assert!(token.authorize(inc_id, &isolate("api-web"), now).is_ok());
+
+        for (label, action) in [
+            ("unrelated documentation IP", ban("203.0.113.7", 600)),
+            ("unrelated public IP", ban("8.8.8.8", 600)),
+            (
+                "container not named in the incident",
+                isolate("production-db"),
+            ),
+        ] {
+            let err = token.authorize(inc_id, &action, now).unwrap_err();
+            eprintln!("token deny ({label}): {err}");
+            assert!(
+                matches!(
+                    err,
+                    PolicyError::TargetNotAllowed(_) | PolicyError::ContainerNotAllowed(_)
+                ),
+                "{label}: {err}"
+            );
+        }
+
+        for action in [
+            ActionCommand::ChallengeIp {
+                ip: "203.0.113.7".parse().unwrap(),
+                ttl_secs: 60,
+                reason: "test".into(),
+            },
+            ActionCommand::EnableTarpit {
+                ip: "203.0.113.7".parse().unwrap(),
+                ttl_secs: 60,
+                reason: "test".into(),
+            },
+            ActionCommand::RateLimitIp {
+                ip: "203.0.113.7".parse().unwrap(),
+                rps: 5,
+                ttl_secs: 60,
+                reason: "test".into(),
+            },
+        ] {
+            let err = token.authorize(inc_id, &action, now).unwrap_err();
+            eprintln!("token deny ({}): {err}", action.tool_name());
+            assert_eq!(
+                err,
+                PolicyError::TargetNotAllowed("203.0.113.7".parse().unwrap())
+            );
+        }
     }
 }
