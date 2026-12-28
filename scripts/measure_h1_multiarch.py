@@ -655,10 +655,6 @@ def run_startup(
             return Path(f"/proc/{dd_proc.pid}/smaps_rollup").is_file()
 
         wait_until(dd_ready, READY_TIMEOUT_S, health)
-        # Collectors without a ready log line can still fail just after the
-        # sentinel reports that it is running. Give them a short settle window
-        # and abort if any collector stops.
-        sleep_until(time.monotonic() + 0.5, health)
         dd_startup_s = time.monotonic() - dd_start
 
         tokens_ready = read_tokens(db_path)
@@ -775,8 +771,10 @@ def run_startup(
             fh.write("datum=median of samples in this startup; samples are not replicates\n")
             fh.write("memory_unit=MiB (KiB / 1024)\n")
             fh.write(
-                "cpu_definition=total utime+stime difference over the sampling window, "
-                "as percent of one CPU\n"
+                "cpu_definition=samples.csv daredevil_cpu_pct/actuatord_cpu_pct are "
+                "utime+stime deltas since the previous sample, as percent of one CPU; "
+                "startups.csv and the values below are the same names computed from the "
+                "total tick difference over the whole sampling window\n"
             )
             fh.write(f"daredevil_cpu_pct={dd_cpu_pct:.3f}\n")
             fh.write(f"actuatord_cpu_pct={ad_cpu_pct:.3f}\n")
@@ -927,7 +925,11 @@ def main(argv: list[str]) -> int:
         fh.write("memory_unit=MiB (KiB / 1024)\n")
         fh.write("pss_source=/proc/<pid>/smaps_rollup\n")
         fh.write("status_source=/proc/<pid>/status\n")
-        fh.write("cpu_source=/proc/<pid>/stat utime+stime total over the sampling window\n")
+        fh.write(
+            "cpu_source=samples.csv daredevil_cpu_pct/actuatord_cpu_pct are per-sample "
+            "utime+stime deltas since the previous sample; startups.csv daredevil_cpu_pct/"
+            "actuatord_cpu_pct are the total tick difference over the whole sampling window\n"
+        )
         fh.write("clock=time.monotonic\n")
         fh.write("datum=median of samples within each startup; samples are not replicates\n")
         fh.write(
