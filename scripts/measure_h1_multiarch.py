@@ -9,16 +9,18 @@ Memory is reported in MiB (KiB / 1024). This script records measurements and
 does not declare an H1 verdict.
 
 Startup duration ("duración de cada arranque"):
-  actuatord_startup_s — wall time from launching daredevil-actuatord until its
-    log reports that it is listening and the Unix socket exists.
-  daredevil_startup_s — wall time from launching daredevil until its log reports
-    that the sentinel is running, the process holds the study database, and
-    budget_ledger is readable.
+  actuatord_startup_s — monotonic time from launching daredevil-actuatord until
+    its log reports that it is listening and the Unix socket exists.
+  daredevil_startup_s — monotonic time from launching daredevil until its log
+    reports that the sentinel is running, enabled collectors that emit a ready
+    line are up, the process holds the study database, and budget_ledger is
+    readable.
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import os
 import secrets
 import shutil
@@ -44,6 +46,10 @@ READY_TIMEOUT_S = 30.0
 BUILD_PROFILE = "release"
 DD_READY_MARK = "Daredevil sentinel running"
 AD_READY_MARK = "daredevil-actuatord listening"
+HONEYPOT_READY_MARK = "honeypot collector listening"
+BROKER_READY_MARK = "MCP Action Broker listening"
+COLLECTOR_STOPPED_MARK = "collector stopped"
+FIXED_RUST_LOG = "info"
 
 
 class MeasureError(RuntimeError):
@@ -275,11 +281,52 @@ def git_output(repo: Path, *args: str) -> str:
     return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
 
 
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def resolve_path(base: Path, value: str) -> str:
     path = Path(value)
     if not path.is_absolute():
         path = (base / path).resolve()
     return str(path)
+
+
+def collector_enabled(section: Any, default: bool) -> bool:
+    if not isinstance(section, dict):
+        return False
+    if "enabled" not in section:
+        return default
+    return bool(section.get("enabled"))
+
+
+def inspect_runtime_config(path: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as fh:
+        cfg = yaml.safe_load(fh)
+    if not isinstance(cfg, dict):
+        die(f"isolated config is not a YAML mapping: {path}")
+    collectors = cfg.get("collectors") or {}
+    if not isinstance(collectors, dict):
+        die("collectors section is not a mapping")
+    enabled = []
+    if collector_enabled(collectors.get("honeypot"), True):
+        enabled.append("honeypot")
+    for name, default in (
+        ("http_log", True),
+        ("ssh_log", True),
+        ("fim", False),
+        ("docker_events", False),
+        ("wazuh_alerts", False),
+    ):
+        if collector_enabled(collectors.get(name), default):
+            enabled.append(name)
+    broker = cfg.get("broker") or {}
+    broker_enabled = bool(broker.get("enabled")) if isinstance(broker, dict) else False
+    return {"enabled_collectors": enabled, "broker_enabled": broker_enabled}
 
 
 def write_isolated_config(src: Path, dst: Path, runtime_dir: Path) -> dict[str, str]:
@@ -345,9 +392,20 @@ def write_isolated_config(src: Path, dst: Path, runtime_dir: Path) -> dict[str, 
         "socket_path": new_sock,
         "policies_file": str(policies),
         "secret_env": str(actuatord["secret_env"]),
-        "daredevil_log": str(runtime_dir / "daredevil.log"),
-        "actuatord_log": str(runtime_dir / "actuatord.log"),
     }
+
+
+def child_env(secret_env: str, worker_threads: int, malloc_arena_max: int) -> dict[str, str]:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TOKIO_WORKER_THREADS": str(worker_threads),
+        "MALLOC_ARENA_MAX": str(malloc_arena_max),
+        "RUST_LOG": FIXED_RUST_LOG,
+        secret_env: secrets.token_hex(32),
+    }
+    return env
 
 
 def stop_proc(proc: subprocess.Popen[Any] | None) -> None:
@@ -368,21 +426,34 @@ def stop_proc(proc: subprocess.Popen[Any] | None) -> None:
         proc.wait(timeout=1)
 
 
-def wait_until(predicate, timeout_s: float, on_dead) -> None:
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        on_dead()
+def log_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def log_contains(path: Path, mark: str) -> bool:
+    return mark in log_text(path)
+
+
+def sleep_until(deadline_mono: float, health) -> None:
+    while True:
+        health()
+        remaining = deadline_mono - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.2, remaining))
+
+
+def wait_until(predicate, timeout_s: float, health) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        health()
         if predicate():
             return
         time.sleep(0.1)
     die(f"timed out after {timeout_s:.0f}s waiting for readiness")
-
-
-def log_contains(path: Path, mark: str) -> bool:
-    try:
-        return mark in path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
 
 
 SAMPLE_FIELDS = [
@@ -423,11 +494,11 @@ def sample_once(
     ad_pid: int,
     db_path: Path,
     prev_cpu: dict[str, int],
-    prev_time: float,
+    prev_mono: float,
     clk_tck: int,
 ) -> tuple[dict[str, Any], dict[str, int], float]:
-    now = time.time()
-    elapsed = now - prev_time
+    now = time.monotonic()
+    elapsed = now - prev_mono
     dd_mem = read_smaps_rollup(dd_pid, "daredevil")
     ad_mem = read_smaps_rollup(ad_pid, "daredevil-actuatord")
     dd_status = read_status(dd_pid, "daredevil")
@@ -485,6 +556,8 @@ def run_startup(
     sample_s: float,
     interval_s: float,
     clk_tck: int,
+    worker_threads: int,
+    malloc_arena_max: int,
 ) -> dict[str, Any]:
     startup_dir = run_dir / f"startup-{startup_idx:02d}"
     if startup_dir.exists():
@@ -494,15 +567,12 @@ def run_startup(
     runtime_dir = Path(tempfile.mkdtemp(prefix=f"h1-startup-{startup_idx:02d}-"))
     isolated_config = runtime_dir / "daredevil.h1-study.isolated.yaml"
     reloc = write_isolated_config(config_path, isolated_config, runtime_dir)
+    runtime = inspect_runtime_config(isolated_config)
     db_path = Path(reloc["sqlite_path"])
     sock_path = Path(reloc["socket_path"])
-    dd_log = Path(reloc["daredevil_log"])
-    ad_log = Path(reloc["actuatord_log"])
-
-    secret_env = reloc["secret_env"]
-    env = os.environ.copy()
-    if not env.get(secret_env):
-        env[secret_env] = secrets.token_hex(32)
+    dd_log = startup_dir / "daredevil.log"
+    ad_log = startup_dir / "actuatord.log"
+    env = child_env(reloc["secret_env"], worker_threads, malloc_arena_max)
 
     print(f"[*] startup {startup_idx}: validating isolated config {isolated_config}")
     validate = subprocess.run(
@@ -510,6 +580,7 @@ def run_startup(
         check=False,
         text=True,
         capture_output=True,
+        env=env,
     )
     if validate.returncode != 0:
         shutil.rmtree(runtime_dir, ignore_errors=True)
@@ -519,7 +590,7 @@ def run_startup(
     dd_proc: subprocess.Popen[Any] | None = None
     try:
         print(f"[*] startup {startup_idx}: launching daredevil-actuatord and daredevil")
-        ad_start = time.time()
+        ad_start = time.monotonic()
         with ad_log.open("w", encoding="utf-8") as ad_fh:
             ad_proc = subprocess.Popen(
                 [
@@ -529,26 +600,33 @@ def run_startup(
                     "--policies",
                     reloc["policies_file"],
                     "--secret-env",
-                    secret_env,
+                    reloc["secret_env"],
                 ],
                 stdout=ad_fh,
                 stderr=subprocess.STDOUT,
                 env=env,
             )
 
-        def ad_dead() -> None:
+        def health() -> None:
             if ad_proc is None or ad_proc.poll() is not None or not proc_alive(ad_proc.pid):
-                log = ad_log.read_text(encoding="utf-8", errors="replace") if ad_log.exists() else ""
-                die(f"daredevil-actuatord exited during startup {startup_idx}:\n{log}")
+                die(f"daredevil-actuatord exited during startup {startup_idx}:\n{log_text(ad_log)}")
+            if dd_proc is not None and (
+                dd_proc.poll() is not None or not proc_alive(dd_proc.pid)
+            ):
+                die(f"daredevil exited during startup {startup_idx}:\n{log_text(dd_log)}")
+            if log_contains(dd_log, COLLECTOR_STOPPED_MARK):
+                die(
+                    f"a collector stopped during startup {startup_idx}:\n{log_text(dd_log)}"
+                )
 
         wait_until(
             lambda: sock_path.is_socket() and log_contains(ad_log, AD_READY_MARK),
             READY_TIMEOUT_S,
-            ad_dead,
+            health,
         )
-        ad_startup_s = time.time() - ad_start
+        ad_startup_s = time.monotonic() - ad_start
 
-        dd_start = time.time()
+        dd_start = time.monotonic()
         with dd_log.open("w", encoding="utf-8") as dd_fh:
             dd_proc = subprocess.Popen(
                 [str(bin_path), "run", "--config", str(isolated_config)],
@@ -557,16 +635,16 @@ def run_startup(
                 env=env,
             )
 
-        def dd_dead() -> None:
-            if dd_proc is None or dd_proc.poll() is not None or not proc_alive(dd_proc.pid):
-                log = dd_log.read_text(encoding="utf-8", errors="replace") if dd_log.exists() else ""
-                die(f"daredevil exited during startup {startup_idx}:\n{log}")
-            ad_dead()
-
         def dd_ready() -> bool:
             if dd_proc is None:
                 return False
             if not log_contains(dd_log, DD_READY_MARK):
+                return False
+            if runtime["broker_enabled"] and not log_contains(dd_log, BROKER_READY_MARK):
+                return False
+            if "honeypot" in runtime["enabled_collectors"] and not log_contains(
+                dd_log, HONEYPOT_READY_MARK
+            ):
                 return False
             if not db_path.is_file() or not db_held_by_pid(dd_proc.pid, db_path):
                 return False
@@ -576,8 +654,12 @@ def run_startup(
                 return False
             return Path(f"/proc/{dd_proc.pid}/smaps_rollup").is_file()
 
-        wait_until(dd_ready, READY_TIMEOUT_S, dd_dead)
-        dd_startup_s = time.time() - dd_start
+        wait_until(dd_ready, READY_TIMEOUT_S, health)
+        # Collectors without a ready log line can still fail just after the
+        # sentinel reports that it is running. Give them a short settle window
+        # and abort if any collector stops.
+        sleep_until(time.monotonic() + 0.5, health)
+        dd_startup_s = time.monotonic() - dd_start
 
         tokens_ready = read_tokens(db_path)
         incidents_ready = read_incidents(db_path)
@@ -586,37 +668,32 @@ def run_startup(
             f"[*] startup {startup_idx}: stabilizing for {stabilize_s:.3f}s "
             f"(daredevil={dd_proc.pid} actuatord={ad_proc.pid})"
         )
-        stabilize_deadline = time.time() + stabilize_s
-        while time.time() < stabilize_deadline:
-            dd_dead()
-            time.sleep(min(0.5, max(0.0, stabilize_deadline - time.time())))
+        sleep_until(time.monotonic() + stabilize_s, health)
 
         tokens_stab = read_tokens(db_path)
         incidents_stab = read_incidents(db_path)
 
         samples_path = startup_dir / "samples.csv"
         rows: list[dict[str, Any]] = []
-        prev_cpu = {
+        cpu_window_start = {
             "daredevil": read_cpu_ticks(dd_proc.pid, "daredevil"),
             "actuatord": read_cpu_ticks(ad_proc.pid, "daredevil-actuatord"),
         }
-        prev_time = time.time()
-        sample_deadline = prev_time + sample_s
+        prev_cpu = dict(cpu_window_start)
+        window_start = time.monotonic()
+        prev_mono = window_start
         idx = 0
         print(
             f"[*] startup {startup_idx}: sampling for {sample_s:.3f}s every {interval_s:.3f}s"
         )
         while True:
-            next_sample = prev_time + interval_s
-            while time.time() < next_sample:
-                dd_dead()
-                time.sleep(min(0.2, max(0.0, next_sample - time.time())))
             idx += 1
-            row, prev_cpu, prev_time = sample_once(
-                idx, dd_proc.pid, ad_proc.pid, db_path, prev_cpu, prev_time, clk_tck
+            sleep_until(window_start + idx * interval_s, health)
+            row, prev_cpu, prev_mono = sample_once(
+                idx, dd_proc.pid, ad_proc.pid, db_path, prev_cpu, prev_mono, clk_tck
             )
             rows.append(row)
-            if prev_time >= sample_deadline:
+            if idx * interval_s >= sample_s:
                 break
 
         if not rows:
@@ -626,6 +703,14 @@ def run_startup(
             writer = csv.DictWriter(fh, fieldnames=SAMPLE_FIELDS)
             writer.writeheader()
             writer.writerows(rows)
+
+        window_elapsed = prev_mono - window_start
+        dd_cpu_ticks = prev_cpu["daredevil"] - cpu_window_start["daredevil"]
+        ad_cpu_ticks = prev_cpu["actuatord"] - cpu_window_start["actuatord"]
+        if dd_cpu_ticks < 0 or ad_cpu_ticks < 0:
+            die("CPU tick counters moved backwards over the sampling window")
+        dd_cpu_pct = cpu_pct(dd_cpu_ticks, window_elapsed, clk_tck)
+        ad_cpu_pct = cpu_pct(ad_cpu_ticks, window_elapsed, clk_tck)
 
         tokens_end = read_tokens(db_path)
         incidents_end = read_incidents(db_path)
@@ -647,8 +732,11 @@ def run_startup(
             "median_actuatord_vmhwm_mib": f"{median([float(r['actuatord_vmhwm_mib']) for r in rows]):.3f}",
             "median_daredevil_threads": f"{median([float(r['daredevil_threads']) for r in rows]):.1f}",
             "median_actuatord_threads": f"{median([float(r['actuatord_threads']) for r in rows]):.1f}",
-            "median_daredevil_cpu_pct": f"{median([float(r['daredevil_cpu_pct']) for r in rows]):.3f}",
-            "median_actuatord_cpu_pct": f"{median([float(r['actuatord_cpu_pct']) for r in rows]):.3f}",
+            "daredevil_cpu_pct": f"{dd_cpu_pct:.3f}",
+            "actuatord_cpu_pct": f"{ad_cpu_pct:.3f}",
+            "daredevil_cpu_ticks": dd_cpu_ticks,
+            "actuatord_cpu_ticks": ad_cpu_ticks,
+            "cpu_window_s": f"{window_elapsed:.3f}",
             "tokens_ready": tokens_ready,
             "tokens_stabilization": tokens_stab,
             "tokens_sampling": tokens_end - tokens_stab,
@@ -671,20 +759,30 @@ def run_startup(
             fh.write(f"daredevil_pid={dd_proc.pid}\n")
             fh.write(f"actuatord_pid={ad_proc.pid}\n")
             fh.write(
-                "startup_definition=actuatord_startup_s is wall time from launching "
+                "startup_definition=actuatord_startup_s is monotonic time from launching "
                 "daredevil-actuatord until its log reports that it is listening and the "
-                "Unix socket exists; daredevil_startup_s is wall time from launching "
-                "daredevil until its log reports that the sentinel is running, the process "
-                "holds the study database, and budget_ledger is readable\n"
+                "Unix socket exists; daredevil_startup_s is monotonic time from launching "
+                "daredevil until its log reports that the sentinel is running, enabled "
+                "collectors with a ready line are up, the process holds the study database, "
+                "and budget_ledger is readable\n"
             )
             fh.write(f"actuatord_startup_s={ad_startup_s:.3f}\n")
             fh.write(f"daredevil_startup_s={dd_startup_s:.3f}\n")
             fh.write(f"stabilize_s={stabilize_s:.3f}\n")
             fh.write(f"sample_s={sample_s:.3f}\n")
             fh.write(f"interval_s={interval_s:.3f}\n")
+            fh.write(f"enabled_collectors={','.join(runtime['enabled_collectors'])}\n")
             fh.write("datum=median of samples in this startup; samples are not replicates\n")
             fh.write("memory_unit=MiB (KiB / 1024)\n")
-            fh.write("cpu_definition=difference of utime+stime between samples, as percent of one CPU\n")
+            fh.write(
+                "cpu_definition=total utime+stime difference over the sampling window, "
+                "as percent of one CPU\n"
+            )
+            fh.write(f"daredevil_cpu_pct={dd_cpu_pct:.3f}\n")
+            fh.write(f"actuatord_cpu_pct={ad_cpu_pct:.3f}\n")
+            fh.write(f"daredevil_cpu_ticks={dd_cpu_ticks}\n")
+            fh.write(f"actuatord_cpu_ticks={ad_cpu_ticks}\n")
+            fh.write(f"cpu_window_s={window_elapsed:.3f}\n")
             fh.write(f"tokens_ready={tokens_ready}\n")
             fh.write(f"tokens_stabilization={tokens_stab}\n")
             fh.write(f"tokens_sampling={tokens_end - tokens_stab}\n")
@@ -695,17 +793,20 @@ def run_startup(
             fh.write(f"incidents_total={incidents_end}\n")
             fh.write(f"sqlite_path={db_path}\n")
             fh.write(f"actuatord_socket={sock_path}\n")
+            fh.write(f"daredevil_log={dd_log}\n")
+            fh.write(f"actuatord_log={ad_log}\n")
             fh.write("relocation:\n")
             fh.write(f"  sqlite_path: {reloc['orig_db']} -> {reloc['sqlite_path']}\n")
             fh.write(f"  actuatord_socket: {reloc['orig_sock']} -> {reloc['socket_path']}\n")
-            fh.write(f"  daredevil_log: stdout/stderr -> {reloc['daredevil_log']}\n")
-            fh.write(f"  actuatord_log: stdout/stderr -> {reloc['actuatord_log']}\n")
+            fh.write(f"  daredevil_log: stdout/stderr -> {dd_log}\n")
+            fh.write(f"  actuatord_log: stdout/stderr -> {ad_log}\n")
             fh.write(
                 "  unchanged_study_settings: policies, detectors, knowledge, agents, broker, "
                 "collectors (except resolved relative paths), notifiers, autonomy mode\n"
             )
         print(
             f"[+] startup {startup_idx}: median_pss_total_mib={summary['median_pss_total_mib']} "
+            f"daredevil_cpu_pct={summary['daredevil_cpu_pct']} "
             f"tokens_total={tokens_end} incidents_total={incidents_end} samples={len(rows)}"
         )
         return summary
@@ -725,11 +826,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--sample-s", type=float, default=300.0)
     parser.add_argument("--interval-s", type=float, default=5.0)
     parser.add_argument("--out-dir", default=None)
-    parser.add_argument(
-        "--bench",
-        action="store_true",
-        help="Also run the N=30 daredevil bench after the idle startups.",
-    )
+    parser.add_argument("--tokio-worker-threads", type=int, default=2)
+    parser.add_argument("--malloc-arena-max", type=int, default=2)
     return parser.parse_args(argv)
 
 
@@ -739,6 +837,8 @@ def main(argv: list[str]) -> int:
         die("--startups must be >= 1")
     if args.stabilize_s < 0 or args.sample_s <= 0 or args.interval_s <= 0:
         die("--stabilize-s must be >= 0 and --sample-s/--interval-s must be > 0")
+    if args.tokio_worker_threads < 1 or args.malloc_arena_max < 1:
+        die("--tokio-worker-threads and --malloc-arena-max must be >= 1")
     if not Path("/proc/self/smaps_rollup").is_file():
         die("PSS requires /proc/<pid>/smaps_rollup; this host cannot provide a real H1 memory measurement")
 
@@ -759,18 +859,35 @@ def main(argv: list[str]) -> int:
 
     kernel = f"{os.uname().sysname} {os.uname().release}"
     cpu = detect_cpu_model()
+    cpu_count = os.cpu_count()
+    if not cpu_count:
+        die("could not determine CPU count")
     pagesize = os.sysconf("SC_PAGESIZE")
     libc = detect_libc()
     clk_tck = os.sysconf("SC_CLK_TCK")
     commit = git_output(repo, "rev-parse", "HEAD")
     dirty = "true" if git_output(repo, "status", "--porcelain") else "false"
+    config_hash = sha256_file(config_path)
+    try:
+        rustc_version = subprocess.check_output(["rustc", "--version"], text=True).strip()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        die(f"could not read rustc version: {exc}")
 
     print(
-        f"[*] Building daredevil and daredevil-actuatord with --{BUILD_PROFILE} "
+        f"[*] Building daredevil and daredevil-actuatord with --locked --{BUILD_PROFILE} "
         f"so binaries match commit {commit} (dirty={dirty})"
     )
     build = subprocess.run(
-        ["cargo", "build", "--release", "-p", "daredevil", "-p", "daredevil-actuatord"],
+        [
+            "cargo",
+            "build",
+            "--locked",
+            "--release",
+            "-p",
+            "daredevil",
+            "-p",
+            "daredevil-actuatord",
+        ],
         cwd=repo,
         check=False,
     )
@@ -789,13 +906,20 @@ def main(argv: list[str]) -> int:
         fh.write(f"git_commit={commit}\n")
         fh.write(f"git_dirty={dirty}\n")
         fh.write(f"build_profile={BUILD_PROFILE}\n")
+        fh.write("cargo_build=cargo build --locked --release -p daredevil -p daredevil-actuatord\n")
+        fh.write(f"rustc_version={rustc_version}\n")
+        fh.write(f"config_path={config_path}\n")
+        fh.write(f"config_sha256={config_hash}\n")
         fh.write(f"arch={arch}\n")
         fh.write(f"kernel={kernel}\n")
         fh.write(f"cpu={cpu}\n")
+        fh.write(f"cpu_count={cpu_count}\n")
         fh.write(f"pagesize={pagesize}\n")
         fh.write(f"libc={libc}\n")
         fh.write(f"clk_tck={clk_tck}\n")
-        fh.write(f"config_path={config_path}\n")
+        fh.write(f"tokio_worker_threads={args.tokio_worker_threads}\n")
+        fh.write(f"malloc_arena_max={args.malloc_arena_max}\n")
+        fh.write(f"rust_log={FIXED_RUST_LOG}\n")
         fh.write(f"startups={args.startups}\n")
         fh.write(f"stabilize_s={args.stabilize_s}\n")
         fh.write(f"sample_s={args.sample_s}\n")
@@ -803,14 +927,16 @@ def main(argv: list[str]) -> int:
         fh.write("memory_unit=MiB (KiB / 1024)\n")
         fh.write("pss_source=/proc/<pid>/smaps_rollup\n")
         fh.write("status_source=/proc/<pid>/status\n")
-        fh.write("cpu_source=/proc/<pid>/stat utime+stime difference between samples\n")
+        fh.write("cpu_source=/proc/<pid>/stat utime+stime total over the sampling window\n")
+        fh.write("clock=time.monotonic\n")
         fh.write("datum=median of samples within each startup; samples are not replicates\n")
         fh.write(
-            "startup_definition=actuatord_startup_s is wall time from launching "
+            "startup_definition=actuatord_startup_s is monotonic time from launching "
             "daredevil-actuatord until its log reports that it is listening and the "
-            "Unix socket exists; daredevil_startup_s is wall time from launching "
-            "daredevil until its log reports that the sentinel is running, the process "
-            "holds the study database, and budget_ledger is readable\n"
+            "Unix socket exists; daredevil_startup_s is monotonic time from launching "
+            "daredevil until its log reports that the sentinel is running, enabled "
+            "collectors with a ready line are up, the process holds the study database, "
+            "and budget_ledger is readable\n"
         )
         fh.write("verdict=none; this script records measurements only\n")
 
@@ -827,6 +953,8 @@ def main(argv: list[str]) -> int:
                 sample_s=args.sample_s,
                 interval_s=args.interval_s,
                 clk_tck=clk_tck,
+                worker_threads=args.tokio_worker_threads,
+                malloc_arena_max=args.malloc_arena_max,
             )
         )
 
@@ -839,44 +967,6 @@ def main(argv: list[str]) -> int:
 
     print(f"[+] wrote {len(summaries)} startup rows to {summary_path}")
     print("[+] H1 measurements recorded; no verdict is declared")
-
-    if args.bench:
-        bench_csv = run_dir / f"benchmark_results_{arch}_n30.csv"
-        bench_json = run_dir / f"benchmark_summary_{arch}_n30.json"
-        print(f"[*] Running 2-arm N=30 benchmark suite on {arch}...")
-        bench = subprocess.run(
-            [
-                str(bin_path),
-                "bench",
-                "-n",
-                "30",
-                "-o",
-                str(bench_csv),
-                "--summary-json",
-                str(bench_json),
-            ],
-            cwd=repo,
-            check=False,
-        )
-        if bench.returncode != 0:
-            die("daredevil bench failed")
-        plot = subprocess.run(
-            [
-                sys.executable,
-                "scripts/plot_benchmark.py",
-                "--csv",
-                str(bench_csv),
-                "--out-dir",
-                str(run_dir),
-            ],
-            cwd=repo,
-            check=False,
-        )
-        if plot.returncode != 0:
-            die("plot_benchmark.py failed")
-    else:
-        print("[*] N=30 bench is off by default; pass --bench to run it")
-
     print(f"[+] H1 artifacts ready in: {run_dir}")
     return 0
 
