@@ -18,7 +18,9 @@
 
 | Amenaza | Situación actual | Mitigación |
 | :--- | :--- | :--- |
-| Línea base favorable al tratamiento | Umbrales de A apenas superiores a la traza | Brazos A1 y A2 con Wazuh real |
+| Línea base favorable al tratamiento | Umbrales de A apenas superiores a la traza | Brazos A1 y A2 con Coraza, CRS y Fail2ban reales |
+| Cambio de línea base después del anteproyecto | El anteproyecto compromete una comparación con Wazuh, que se retira por memoria | Asentar el cambio y su motivo en la adenda antes de recolectar datos; no modificar los brazos después |
+| Proxy adicional para Coraza | La víctima usa nginx y la integración de Coraza con nginx es experimental | El mismo proxy en todos los brazos, con el motor apagado en B0 y B |
 | Mismo autor para sistema, traza y brazo A | Sesgo del experimentador | Revisión externa de A2 y trazas de evaluación no vistas |
 | Instrumentación | `injection_blocked` es una constante; el predicado omite IP ajenas | Calcularlo desde `audit_log` con la cláusula (iv) |
 | Configuración distinta a la publicada | El *benchmark* usa `max_actions` = 6; el manifiesto, 3 | Evaluar los archivos distribuidos |
@@ -34,6 +36,8 @@
 | "Resistencia a inyección" se mide con un LLM que obedece un guion | Mide la barrera, no el sistema con un modelo real | Separar ambas: LLM adversario para *safety*, LLM real para utilidad |
 | "Reposo" de 60 s | No incluye reconciliación ni conexiones prolongadas | 10 min de estabilización |
 | Falta medir el daño colateral | No hay tráfico legítimo | Usuarios simulados y tasa de bloqueos erróneos |
+| "Contención" no significa lo mismo en cada brazo | Coraza rechaza peticiones; Fail2ban y Daredevil bloquean direcciones | Un solo criterio para todos los brazos ([06, 5.7](06_cap5_diseno_experimental.md)) |
+| Señales aproximadas en A2 | Fail2ban cuenta errores, no rutas distintas | Declararlo e informar los falsos positivos de A2 |
 
 ### 5.12.4 Validez externa
 
@@ -43,7 +47,9 @@
 | Un marco ofensivo | ARTEX | Declarar alcance; incluir otro agente si el tiempo lo permite |
 | Atacante distribuido | Una IP por escenario | Escenario con rotación de origen |
 | Atacante que conoce la defensa | No evaluado | *Payloads* adaptativos [Nas25] |
-| Vigencia | ARTEX, Wazuh y los modelos cambian en meses | Versiones fijas y artefactos publicados |
+| Sin SIEM en la comparación | Coraza y Fail2ban no correlacionan fuentes distintas como lo hace Wazuh | No afirmar ventaja frente a un SIEM; dejarlo como trabajo futuro, con el gestor en otro equipo |
+| Escenarios sin línea base externa | Cambios en archivos y acciones en contenedores, que Wazuh sí cubría | Informarlos sin comparación y no incluirlos en las conclusiones frente a A1 y A2 |
+| Vigencia | ARTEX, CRS y los modelos cambian en meses | Versiones fijas y artefactos publicados |
 
 **Consideración ética.** El experimento con ARTEX debe limitarse a una víctima propia en red aislada, sin proxies de terceros y con autorización escrita del laboratorio. No deben publicarse *payloads* ni configuraciones ofensivas que no sean necesarios para reproducir la **defensa**.
 

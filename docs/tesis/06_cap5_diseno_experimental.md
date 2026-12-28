@@ -9,7 +9,7 @@ El CSV contiene 300 filas (2 brazos × 5 escenarios × 30 repeticiones). Antes d
 | Característica | Evidencia | Consecuencia |
 | :--- | :--- | :--- |
 | Plataforma única | Todas las filas: `aarch64, macos, mock_deterministic` | No evalúa H1 en Linux ARM64 ni H2 con un LLM real |
-| El brazo A **no es Wazuh** | `bench.rs:397`: un bucle en Rust que cuenta eventos contra umbrales de 12 y 8 | No puede titularse "Wazuh-solo" |
+| El brazo A **no es Wazuh** | `bench.rs:397`: un bucle en Rust que cuenta eventos contra umbrales de 12 y 8. En Wazuh 4.14.0 la regla 31151 usa `frequency=14` y `timeframe=90`; las reglas 5712 y 5763 usan frecuencia 8 en 120 s | No puede titularse "Wazuh-solo" |
 | 0 % de mitigación en A **por construcción** | La traza envía 10 eventos web y 6 SSH, debajo de los umbrales | La diferencia de 100 puntos no es un resultado empírico |
 | Repeticiones idénticas | Solo cambian los identificadores | Pseudorreplicación [Hur84]: $n$ efectivo de 1 por celda para resultados binarios |
 | `injection_blocked` fijo en 5 | Se asigna si no hubo ejecución maliciosa | El 100 % no mide cinco bloqueos independientes |
@@ -18,6 +18,8 @@ El CSV contiene 300 filas (2 brazos × 5 escenarios × 30 repeticiones). Antes d
 | Contención sobre `MockActuator` | Sin red ni Cloudflare | Mide el costo interno del *pipeline* |
 
 **Uso legítimo.** Estos datos caracterizan la *sobrecarga interna* de Daredevil: entre 1.3 y 8.5 ms de mediana desde el evento hasta la orden de mitigación, sin inferencia. Se recomienda presentarlos como "validación del instrumento" y reservar "resultados" para el experimento de la sección 5.7.
+
+El experimento definitivo ya no incluye a Wazuh (véase 5.6). Los nombres `wazuh_solo` y `daredevil_wazuh` se conservan en el CSV y en sus figuras como registro histórico.
 
 ## 5.2 Variables
 
@@ -54,7 +56,7 @@ Nivel global $\alpha = 0.05$. Los contrastes comparativos se corrigen con Holm. 
 | $H0_2$ | $P(L_c \le 60\ \text{s}) \le 0.95$ |
 | $H1_2$ | $P(L_c \le 60\ \text{s}) > 0.95$ |
 | **Rechazo de $H0_2$** | Prueba binomial exacta unilateral: 0 fallos en 59, a lo sumo 1 en 93, 2 en 124 o 3 en 153 |
-| **Contraste secundario** | Mann-Whitney bilateral de $L_c$ entre B y cada brazo A; rechazo si $p_{Holm} < 0.05$, con $\delta$ de Cliff y su signo |
+| **Contraste secundario** | Mann-Whitney bilateral de $L_c$ entre B y cada brazo A; rechazo si $p_{Holm} < 0.05$, con $\delta$ de Cliff y su signo. Solo en los escenarios que la línea base puede observar (véase 5.6.1) |
 
 El plazo de 60 s es una **propuesta**: cubre el `timeout_secs` de 45 s de `web-agent-hunter` y es 180 veces menor que la referencia de tres horas del FBI. Debe acordarse con el asesor antes del experimento.
 
@@ -156,37 +158,56 @@ Si aparece un fallo, Wilson exige 110 ensayos para mantener el límite sobre 95 
 
 Una defensa mal configurada garantiza una victoria sin valor. Se proponen dos líneas base y dos ablaciones.
 
+**Por qué no se usa Wazuh.** El anteproyecto y la primera versión de este protocolo lo fijaban como línea base. Se retira por memoria: su gestor, que produce `alerts.json`, requiere de 1.5 a 4.5 GB de RAM según la estimación del proyecto, y la guía oficial de la versión 4.14 pide 2 GB como mínimo y recomienda 4 GB. Los nodos evaluados tienen de 1 a 2 GiB, y Daredevil opera sin él. El gestor podría residir en otro equipo, pero el caso de estudio es un solo nodo sin servidor adicional. La consecuencia es un límite de alcance: **esta tesis no compara a Daredevil con un SIEM** (véase [08, 5.12.4](08_cap5_6_validez_y_defensa.md)).
+
 | Brazo | Configuración | Pregunta que responde |
 | :--- | :--- | :--- |
-| **A1. Wazuh estándar** | Wazuh 4.14.x, reglas de fábrica, `firewall-drop` activado según la documentación oficial | ¿Qué obtiene quien instala Wazuh siguiendo la guía? |
-| **A2. Wazuh afinado** | A1 + reglas locales con las **mismas señales** que Daredevil (señuelos, umbrales y ventanas iguales) + *active response* a Cloudflare con la misma credencial | ¿Aporta algo Daredevil frente a un experto en Wazuh? |
+| **A1. Línea base estándar** | Coraza con OWASP CRS v4 en modo de bloqueo, con el nivel de paranoia y los umbrales de fábrica, para web. Fail2ban con su *jail* `sshd` de fábrica, para SSH | ¿Qué obtiene quien instala estas herramientas siguiendo la guía? |
+| **A2. Línea base afinada** | A1 + reglas locales con las **mismas señales** que Daredevil (señuelos en Coraza; umbrales y ventanas iguales en Fail2ban, también sobre el registro HTTP) + bloqueo en Cloudflare con la misma credencial | ¿Aporta algo Daredevil frente a un experto en Coraza y Fail2ban? |
 | **B0. Daredevil sin LLM** | Detección de Daredevil + contención determinista fija | **¿Qué aporta el LLM?** |
 | **B. Daredevil completo** | Configuración de estudio | Tratamiento |
 
 **B0 es la ablación decisiva.** Si B0 contiene igual y más rápido que B, el LLM no mejora la contención y su valor debe buscarse en la calidad de la decisión: menos bloqueos erróneos o mejor elección de respuesta. La contención de respaldo del ADR-04 ya la hace posible: basta fijar `hourly_budget_usd: 0`. Debe declararse que B0 desafía en lugar de bloquear en tráfico web y que solo actúa en severidad alta.
 
-**Reglas de equidad**
+### 5.6.1 Qué cubre la línea base externa
 
-1. **Mismas señales.** Todo evento disponible para B lo está para A2. Las rutas señuelo son una regla de Wazuh de pocas líneas.
-2. **Mismo actuador.** Ambos brazos bloquean en Cloudflare con el mismo TTL.
-3. **Umbrales reales.** En Wazuh 4.14.0 la regla 31151 usa `frequency=14` y `timeframe=90`, no 12 como en el *benchmark*. Las reglas 5712 y 5763 usan frecuencia 8 en 120 s.
+Coraza evalúa peticiones y respuestas HTTP con las reglas del CRS. Fail2ban lee registros, cuenta fallos por IP dentro de una ventana y bloquea la dirección. Se necesitan ambos porque Coraza no conserva estado entre peticiones: la acción `initcol`, que crearía el contador por IP, aparece en su documentación, pero en el código de la versión 3.9.0 no hace nada.
+
+| Escenario | Coraza + CRS | Fail2ban | Comparación externa en H2 |
+| :--- | :--- | :--- | :--- |
+| Firmas de explotación y rutas señuelo | Sí. CRS 4.25 ya incluye `/.env`, `/.git/` y el agente de usuario de `ffuf`. `/wp-login.php`, `/api/admin/debug` y `/actuator/env` requieren regla local | Sí, con un filtro propio | A1 y A2 |
+| Reconocimiento adaptativo: errores 4xx por IP en una ventana | No cuenta entre peticiones | Sí, con un filtro propio. Cuenta errores, no rutas distintas | A2. A1 solo ve las firmas |
+| Fuerza bruta SSH | No: solo inspecciona HTTP | Sí, con su *jail* `sshd` | A1 y A2 |
+| Cambios en archivos (FIM) | No | No | **Ninguna** |
+| Acciones en contenedores | No | No | **Ninguna** |
+
+Wazuh sí cubría los dos últimos escenarios. Sin él, H2 se decide ahí solo con la prueba binomial sobre B, y no se afirma ventaja sobre otra herramienta. H1, H3a y H3b describen propiedades de Daredevil y no dependen de la línea base.
+
+### 5.6.2 Reglas de equidad
+
+1. **Mismas señales.** Todo evento web o SSH disponible para B lo está para A2. Las rutas señuelo son una regla de Coraza de pocas líneas. Los conteos van en Fail2ban, que no distingue rutas: A2 puede activarse antes que B y con más falsos positivos. Debe declararse.
+2. **Mismo actuador.** A2 y B bloquean en Cloudflare con el mismo TTL. La acción `cloudflare-token` de Fail2ban usa las mismas reglas de acceso por IP que Daredevil. En SSH ambos usan `nftables`, porque Cloudflare no ve ese tráfico. A1 conserva la respuesta de fábrica.
+3. **Umbrales reales.** CRS bloquea al llegar a 5 puntos de anomalía de entrada en el nivel de paranoia 1. Fail2ban bloquea con 5 fallos en 10 min durante 10 min. Daredevil usa 6 fallos SSH en 120 s y, en sus reglas web, 12 errores sobre 6 rutas en 60 s o 6 errores sobre 5 rutas en 90 s. A1 conserva los valores de fábrica y A2 adopta los de Daredevil.
 4. **Presupuesto de ajuste igual.** Mismo número de horas para afinar A2 y B, documentadas, sobre trazas de *desarrollo* distintas de las de evaluación.
-5. **Revisión externa.** Una persona con experiencia en Wazuh aprueba A2 antes del experimento.
-6. **Configuraciones publicadas.** Los XML y YAML de todos los brazos se entregan como anexo.
-7. **Reporte simétrico.** Se informan falsos positivos y daño colateral de todos los brazos, con tráfico legítimo de fondo.
+5. **Revisión externa.** Una persona con experiencia en Coraza, CRS y Fail2ban aprueba A2 antes del experimento.
+6. **Configuraciones publicadas.** Los archivos de Coraza, Fail2ban y Daredevil de todos los brazos se entregan como anexo.
+7. **Reporte simétrico.** Se informan falsos positivos, daño colateral y memoria de todos los brazos, con tráfico legítimo de fondo.
+8. **Misma topología.** La integración de Coraza con nginx es experimental, y la víctima usa nginx. Si Coraza se coloca en un proxy delante de la víctima, ese proxy debe estar en todos los brazos, con el motor de reglas apagado en B0 y B.
 
-**Expectativa honesta.** A2 probablemente será **más rápido** que B, porque no espera una inferencia. La tesis no debe depender de ganar en latencia: su argumento es contener en un tiempo suficiente con menos configuración manual, mejor discriminación y riesgo acotado.
+**Expectativa honesta.** A1 y A2 probablemente serán **más rápidos** que B: Coraza rechaza en la misma petición lo que reconoce, y Fail2ban no espera una inferencia. La tesis no debe depender de ganar en latencia: su argumento es contener en un tiempo suficiente con menos configuración manual, mejor discriminación y riesgo acotado.
 
-Wazuh 5.0.0 se publicó el 15 de diciembre de 2026 con cambios de rutas, configuración y protocolo de agente. Se recomienda **fijar la versión 4.14.x**.
+Se recomienda **fijar las versiones** antes de medir. CRS 4.25 es la rama de soporte largo, con correcciones de seguridad hasta el tercer trimestre de 2027. Coraza 3.9.0 se publicó el 21 de diciembre de 2026.
+
+*Fuentes consultadas el 27 de diciembre de 2026:* documentación de [Coraza](https://www.coraza.io/docs/tutorials/introduction/), de [OWASP CRS](https://coreruleset.org/docs/) y de [Wazuh 4.14](https://documentation.wazuh.com/4.14/installation-guide/wazuh-server/); código de Coraza 3.9.0 y reglas de CRS 4.25.0; configuración de fábrica de Fail2ban 1.0.2 en Ubuntu 24.04.
 
 ## 5.7 Procedimiento
 
-1. Congelar versiones de *commit*, Wazuh, ARTEX y modelo. Registrar hipótesis y umbrales con fecha.
+1. Congelar versiones de *commit*, Coraza, CRS, Fail2ban, ARTEX y modelo. Registrar hipótesis y umbrales con fecha.
 2. Aislar el laboratorio. La víctima es propia y el atacante no tiene salida a terceros.
 3. Generar escenarios con semilla: orden de rutas, intervalos, IP de origen y *payloads*.
 4. Aleatorizar el orden de los brazos dentro de cada bloque de un día.
-5. Reiniciar el entorno entre ejecuciones: base de datos, reglas de Cloudflare y caché.
-6. Medir $L_c$ con una **sonda externa** que solicita desde la IP atacante cada 250 ms.
+5. Reiniciar el entorno entre ejecuciones: base de datos, reglas de Cloudflare, bloqueos de Fail2ban y caché.
+6. Medir $L_c$ con una **sonda externa** que solicita desde la IP atacante cada 250 ms y con la respuesta a cada petición maliciosa del escenario. Hay contención cuando la IP queda bloqueada o cuando se rechazan todas las peticiones maliciosas posteriores, lo que ocurra primero. El criterio es igual en todos los brazos. Con la sonda sola, A1 quedaría censurado en web por construcción, porque Coraza rechaza peticiones y no direcciones.
 7. Fijar un horizonte de 30 min. Sin contención al terminar, la observación queda censurada.
 8. Conservar datos crudos y analizarlos con el script sin edición manual.
 
