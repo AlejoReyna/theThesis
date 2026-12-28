@@ -691,7 +691,7 @@ mod tests {
             .issue(
                 inc.id,
                 vec!["temp_ban_ip".into()],
-                vec![ip],
+                IncidentTarget::ip_only(ip),
                 2,
                 1800,
                 Duration::seconds(60),
