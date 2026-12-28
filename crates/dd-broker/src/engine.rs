@@ -2,7 +2,8 @@ use crate::knowledge::KnowledgeBase;
 use chrono::{DateTime, Duration, Utc};
 use dd_domain::ports::{Actuator, AuditEntry, MitigationRecord, StateStore};
 use dd_domain::{
-    ActionCommand, CapabilityToken, IncidentState, PolicyDecision, PolicyEngine, Redactor,
+    ActionCommand, CapabilityToken, IncidentState, IncidentTarget, PolicyDecision, PolicyEngine,
+    Redactor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,7 +27,7 @@ impl TokenStore {
         &self,
         incident_id: Uuid,
         allowed_tools: Vec<String>,
-        allowed_targets: Vec<IpAddr>,
+        incident_target: IncidentTarget,
         max_actions: u32,
         max_ttl_secs: u64,
         valid_for: Duration,
@@ -34,7 +35,7 @@ impl TokenStore {
         let cap = CapabilityToken::new(
             incident_id,
             allowed_tools,
-            allowed_targets,
+            incident_target,
             max_actions,
             max_ttl_secs,
             Utc::now() + valid_for,
@@ -97,9 +98,7 @@ impl TokenStore {
     pub fn authorize_and_consume(
         &self,
         secret: &str,
-        tool: &str,
-        target_ip: Option<IpAddr>,
-        requested_ttl: Option<u64>,
+        action: &ActionCommand,
         now: DateTime<Utc>,
     ) -> Result<CapabilityToken, String> {
         let mut guard = self
@@ -109,7 +108,7 @@ impl TokenStore {
         let cap = guard
             .get_mut(secret)
             .ok_or_else(|| "invalid or unknown capability token".to_string())?;
-        cap.authorize(cap.incident_id, tool, target_ip, requested_ttl, now)
+        cap.authorize(cap.incident_id, action, now)
             .map_err(|e| e.to_string())?;
         cap.record_use();
         Ok(cap.clone())
@@ -393,33 +392,68 @@ impl BrokerEngine {
         args: Value,
         now: DateTime<Utc>,
     ) -> Result<ToolCallOutcome, String> {
-        let cmd = parse_action_command(tool_name, &args)?;
-        let cap = match self.tokens.authorize_and_consume(
-            bearer,
-            tool_name,
-            cmd.target_ip(),
-            cmd.ttl_secs(),
-            now,
-        ) {
+        let cmd = match parse_action_command(tool_name, &args) {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                if let Ok(cap) = self.tokens.inspect(bearer) {
+                    self.audit(
+                        Some(cap.incident_id),
+                        "capability_token",
+                        "capability_denied",
+                        json!({
+                            "tool": tool_name,
+                            "target": args.get("ip").or_else(|| args.get("container")),
+                            "reason": e,
+                        }),
+                    )
+                    .await?;
+                }
+                return Err(e);
+            }
+        };
+        let cap = match self.tokens.authorize_and_consume(bearer, &cmd, now) {
             Ok(cap) => cap,
             Err(e) => {
-                // An agent steered towards someone else's address must leave a trace.
-                if let (Some(ip), Ok(cap)) = (cmd.target_ip(), self.tokens.inspect(bearer)) {
-                    if !cap.allowed_targets.contains(&ip) {
-                        self.audit(
-                            Some(cap.incident_id),
-                            "capability_token",
-                            "capability_denied",
-                            json!({ "tool": tool_name, "target": ip, "reason": e }),
-                        )
-                        .await?;
-                    }
+                // An agent steered towards someone else's subject must leave a trace.
+                if let Ok(inspected) = self.tokens.inspect(bearer) {
+                    self.audit(
+                        Some(inspected.incident_id),
+                        "capability_token",
+                        "capability_denied",
+                        json!({
+                            "tool": tool_name,
+                            "target": cmd
+                                .target_ip()
+                                .map(|ip| ip.to_string())
+                                .or_else(|| cmd.target_container().map(ToString::to_string)),
+                            "reason": e,
+                        }),
+                    )
+                    .await?;
                 }
                 return Err(e);
             }
         };
 
-        match self.policy.evaluate(&cmd) {
+        let incident_target = match self.store.get_incident(cap.incident_id).await? {
+            Some(incident) => incident.attributed_target(),
+            None => {
+                let reason = format!(
+                    "incident {} is missing; mitigation is not bound to an attributed subject",
+                    cap.incident_id
+                );
+                self.audit(
+                    Some(cap.incident_id),
+                    "policy_engine",
+                    "policy_denied",
+                    json!({ "tool": tool_name, "reason": reason }),
+                )
+                .await?;
+                return Err(format!("policy denied: {reason}"));
+            }
+        };
+
+        match self.policy.evaluate_bound(&cmd, &incident_target) {
             PolicyDecision::Deny { reason } => {
                 self.audit(
                     Some(cap.incident_id),
@@ -549,6 +583,11 @@ fn req_str(args: &Value, key: &str) -> Result<String, String> {
 
 fn req_ip(args: &Value) -> Result<IpAddr, String> {
     let raw = req_str(args, "ip")?;
+    if raw.contains('/') {
+        return Err(format!(
+            "target '{raw}' must be an exact IP address, not a CIDR"
+        ));
+    }
     raw.parse::<IpAddr>()
         .map_err(|e| format!("invalid ip '{raw}': {e}"))
 }

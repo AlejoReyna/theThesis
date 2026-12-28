@@ -660,7 +660,7 @@ mod tests {
                     "temp_ban_ip".into(),
                     "submit_verdict".into(),
                 ],
-                inc.client_ip.into_iter().collect(),
+                inc.attributed_target(),
                 4,
                 1800,
                 chrono::Duration::seconds(60),

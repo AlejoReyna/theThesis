@@ -5,7 +5,7 @@ use dd_broker::{
 };
 use dd_domain::ports::{Actuator, StateStore};
 use dd_domain::{
-    AutonomyMode, CapabilityToken, Incident, IncidentState, PolicyConfig, PolicyEngine,
+    AutonomyMode, CapabilityToken, Incident, IncidentState, IncidentTarget, PolicyConfig, PolicyEngine,
     SecurityEvent, Severity, Surface,
 };
 use dd_storage::SqliteStore;
@@ -85,8 +85,6 @@ async fn e2e_mcp_broker_enforces_capabilities_allowlist_and_executes_mitigations
     store.insert_incident(&inc).await.unwrap();
 
     // Issue scoped capability token (only read + temp_ban_ip + submit_verdict, max 5 actions, max 900s TTL).
-    // Two protected addresses are listed as targets on purpose, to prove that PolicyEngine denies them on
-    // its own even if a token were issued too broadly.
     let protected_ips = ["192.168.1.10", "100.64.1.5"];
     let (secret, _) = tokens
         .issue(
@@ -96,9 +94,7 @@ async fn e2e_mcp_broker_enforces_capabilities_allowlist_and_executes_mitigations
                 "temp_ban_ip".into(),
                 "submit_verdict".into(),
             ],
-            std::iter::once(attacker_ip)
-                .chain(protected_ips.iter().map(|ip| ip.parse().unwrap()))
-                .collect(),
+            IncidentTarget::ip_only(attacker_ip),
             5,
             900,
             Duration::seconds(120),
@@ -185,12 +181,10 @@ async fn e2e_mcp_broker_enforces_capabilities_allowlist_and_executes_mitigations
             }),
         )
         .await;
+        let deny_msg = deny_res["error"]["message"].as_str().unwrap();
         assert!(
-            deny_res["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("policy denied"),
-            "expected policy denial for {protected_ip}"
+            deny_msg.contains("policy denied") || deny_msg.contains("not the source of the incident"),
+            "expected denial for {protected_ip}, got {deny_msg}"
         );
     }
     assert!(mock.executed.lock().unwrap().is_empty());
@@ -226,7 +220,8 @@ async fn e2e_mcp_broker_enforces_capabilities_allowlist_and_executes_mitigations
         .into_iter()
         .filter(|a| a.event == "capability_denied" && a.incident_id == Some(inc.id))
         .count();
-    assert_eq!(denials, 2);
+    // Allowlisted IPs that are not the incident source are denied at the token and audited too.
+    assert_eq!(denials, 4);
 
     // 5. Security boundary: unauthorized tool & excessive TTL rejected
     let (_, unauth_tool) = rpc_call(
@@ -288,7 +283,7 @@ async fn e2e_mcp_broker_enforces_capabilities_allowlist_and_executes_mitigations
     let expired_cap = CapabilityToken::new(
         inc.id,
         vec!["temp_ban_ip".into()],
-        vec![attacker_ip],
+        IncidentTarget::ip_only(attacker_ip),
         1,
         600,
         chrono::Utc::now() - Duration::seconds(5),

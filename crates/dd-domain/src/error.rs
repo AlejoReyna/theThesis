@@ -24,6 +24,9 @@ pub enum PolicyError {
     #[error("target IP {0} is not the source of the incident bound to this capability token")]
     TargetNotAllowed(IpAddr),
 
+    #[error("container '{0}' is not named in the incident bound to this capability token")]
+    ContainerNotAllowed(String),
+
     #[error("capability token action quota exhausted ({used}/{max})")]
     ActionQuotaExceeded { used: u32, max: u32 },
 
