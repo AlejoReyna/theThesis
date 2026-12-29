@@ -84,7 +84,7 @@ async fn e2e_honeypot_coalesces_redacts_and_respects_allowlist() {
         assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
     }
 
-    // 1 hit from allowlisted owner LAN IP -> must be ignored
+    // 1 hit from allowlisted owner LAN IP -> no incident, only an audit row
     let resp_lan = client
         .get(format!("http://{addr}/.env"))
         .header("CF-Connecting-IP", "192.168.1.10")
@@ -121,8 +121,10 @@ async fn e2e_honeypot_coalesces_redacts_and_respects_allowlist() {
     assert_eq!(rep.canary_hits, 1);
 
     let audits = store.list_audit_entries(10).await.unwrap();
-    assert_eq!(audits.len(), 1);
-    assert_eq!(audits[0].event, "incident_detected");
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[0].event, "event_allowlisted");
+    assert!(audits[0].details_json.contains("192.168.1.10"));
+    assert_eq!(audits[1].event, "incident_detected");
 
     let sent_alerts = notifier.messages.lock().unwrap();
     assert_eq!(sent_alerts.len(), 1, "expected exactly 1 alert (no spam)");

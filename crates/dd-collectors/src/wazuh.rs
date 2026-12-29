@@ -495,25 +495,22 @@ fn parse_wazuh_timestamp(raw: &str) -> Option<DateTime<Utc>> {
 /// embeds attacker-controlled values such as the User-Agent.
 fn collect_proxy_headers(data: Option<&Value>, full_log_json: Option<&Value>) -> ProxyHeaders {
     let nested = data.and_then(|d| d.get("request")).and_then(|r| r.get("headers"));
-    let mut headers = ProxyHeaders::default();
-    for (keys, name) in [
-        (
-            &["cf_connecting_ip", "CF-Connecting-IP", "cf-connecting-ip"][..],
-            "cf-connecting-ip",
-        ),
-        (&["true_client_ip"][..], "true-client-ip"),
-        (&["x_real_ip"][..], "x-real-ip"),
-    ] {
-        headers.single.extend(
-            [
-                data.and_then(|d| extract_str(d, keys)),
-                nested.and_then(|h| extract_header_ci(h, name)),
-                full_log_json.and_then(|j| extract_str(j, keys)),
-            ]
-            .into_iter()
-            .flatten(),
-        );
-    }
+    let values = |keys: &[&str], name: &str| {
+        [
+            data.and_then(|d| extract_str(d, keys)),
+            nested.and_then(|h| extract_header_ci(h, name)),
+            full_log_json.and_then(|j| extract_str(j, keys)),
+        ]
+        .into_iter()
+        .flatten()
+    };
+    let cf_keys = ["cf_connecting_ip", "CF-Connecting-IP", "cf-connecting-ip"];
+    let mut headers = ProxyHeaders {
+        cf_connecting_ip: values(&cf_keys, "cf-connecting-ip").next(),
+        ..Default::default()
+    };
+    headers.single.extend(values(&["true_client_ip"], "true-client-ip"));
+    headers.single.extend(values(&["x_real_ip"], "x-real-ip"));
     let xff_keys = ["x_forwarded_for", "X-Forwarded-For"];
     headers.forwarded_for = data
         .and_then(|d| extract_str(d, &xff_keys))

@@ -148,9 +148,16 @@ fn extract_client_ip(
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string)
     };
+    // Repeated or non-text values are kept, so that they are rejected instead of taken as absent.
+    let cf_values: Vec<&str> = headers
+        .get_all("cf-connecting-ip")
+        .iter()
+        .map(|v| v.to_str().unwrap_or_default())
+        .collect();
     let claims = ProxyHeaders {
-        single: header("cf-connecting-ip").into_iter().collect(),
+        cf_connecting_ip: (!cf_values.is_empty()).then(|| cf_values.join(", ")),
         forwarded_for: header("x-forwarded-for"),
+        ..Default::default()
     };
     resolve_client_ip(Some(peer), &claims, trusted_proxies).unwrap_or(peer)
 }
@@ -260,6 +267,23 @@ mod tests {
             assert_eq!(resolve("203.0.113.42", name, "127.0.0.1"), "203.0.113.42");
             assert_eq!(resolve("203.0.113.42", name, "198.51.100.200"), "203.0.113.42");
             assert_eq!(resolve("127.0.0.1", name, "198.51.100.77"), "198.51.100.77");
+        }
+    }
+
+    #[test]
+    fn repeated_or_non_text_cf_header_falls_back_to_peer() {
+        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let mut repeated = HeaderMap::new();
+        repeated.append("cf-connecting-ip", "10.0.0.1".parse().unwrap());
+        repeated.append("cf-connecting-ip", "172.31.46.45".parse().unwrap());
+        let mut non_text = HeaderMap::new();
+        non_text.insert("cf-connecting-ip", [0xff].as_slice().try_into().unwrap());
+        for mut headers in [repeated, non_text] {
+            headers.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+            assert_eq!(
+                extract_client_ip(&headers, peer, true, &default_trusted_proxies()),
+                peer.ip()
+            );
         }
     }
 

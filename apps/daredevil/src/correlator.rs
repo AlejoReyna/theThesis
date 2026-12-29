@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 const MAX_WINDOW_EVENTS_PER_KEY: usize = 256;
 const MAX_TRACKED_KEYS: usize = 4096;
+/// Events dropped by the allowlist leave at most one audit row per IP and rule in this window.
+const ALLOWLIST_AUDIT_WINDOW_SECS: i64 = 300;
 
 #[derive(Debug, Clone)]
 struct WindowSample {
@@ -62,17 +64,17 @@ impl CorrelatorActor {
     }
 
     pub async fn process_event(&mut self, event: &SecurityEvent) -> Result<(), String> {
-        if let Some(ip) = event.client_ip {
-            if self.policy.is_allowlisted(ip) {
-                debug!(%ip, event_type = %event.event_type, "ignoring event from allowlisted IP");
-                return Ok(());
-            }
-        } else if !matches!(event.surface, Surface::Fim | Surface::Host) {
+        if event.client_ip.is_none() && !matches!(event.surface, Surface::Fim | Surface::Host) {
             return Ok(());
         }
 
         if self.windows.len() > MAX_TRACKED_KEYS {
             self.prune_windows(event.timestamp);
+        }
+
+        if let Some(ip) = event.client_ip.filter(|ip| self.policy.is_allowlisted(*ip)) {
+            debug!(%ip, event_type = %event.event_type, "ignoring event from allowlisted IP");
+            return self.audit_allowlisted(ip, event).await;
         }
 
         let rules_snapshot = self.rules.clone();
@@ -83,6 +85,63 @@ impl CorrelatorActor {
             if self.evaluate_rule(event.client_ip, compiled, event) {
                 self.handle_match(event.client_ip, compiled, event).await?;
             }
+        }
+        Ok(())
+    }
+
+    /// Leaves a trace of an event dropped by the allowlist, under each rule it would have fired, or
+    /// under no rule (`rule_id: null`). It never opens an incident nor notifies.
+    async fn audit_allowlisted(&mut self, ip: IpAddr, event: &SecurityEvent) -> Result<(), String> {
+        let rules_snapshot = self.rules.clone();
+        let mut fired: Vec<Option<&str>> = Vec::new();
+        for compiled in &rules_snapshot {
+            if compiled.rule.surface == event.surface
+                && self.evaluate_rule(Some(ip), compiled, event)
+            {
+                fired.push(Some(&compiled.rule.id));
+            }
+        }
+        if fired.is_empty() {
+            fired.push(None);
+        }
+
+        let network = self
+            .policy
+            .config()
+            .immutable_allowlist
+            .iter()
+            .find(|net| net.contains(&ip.to_canonical()))
+            .map(ToString::to_string);
+
+        for rule_id in fired {
+            // `handle_match` never sees allowlisted IPs, so these keys do not clash with its own.
+            let key = (Some(ip), rule_id.unwrap_or_default().to_string());
+            if self
+                .cooldowns
+                .get(&key)
+                .is_some_and(|until| event.timestamp < *until)
+            {
+                continue;
+            }
+            self.store
+                .record_audit(&AuditEntry {
+                    id: Uuid::new_v4(),
+                    timestamp: Utc::now(),
+                    incident_id: None,
+                    actor: "correlator".into(),
+                    event: "event_allowlisted".into(),
+                    details_json: serde_json::json!({
+                        "ip": ip.to_string(),
+                        "rule_id": rule_id,
+                        "allowlist": network,
+                        "event_type": event.event_type,
+                        "source": event.source,
+                    })
+                    .to_string(),
+                })
+                .await?;
+            let until = event.timestamp + Duration::seconds(ALLOWLIST_AUDIT_WINDOW_SECS);
+            self.cooldowns.insert(key, until);
         }
         Ok(())
     }
