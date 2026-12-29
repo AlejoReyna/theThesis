@@ -66,6 +66,16 @@ pub(crate) fn parse_ip_str(raw: &str) -> Option<IpAddr> {
         .map(|ip| ip.to_canonical())
 }
 
+/// Parses `CF-Connecting-IP` as set by a trusted proxy: exactly one address, private or public.
+/// Lists, ports and addresses that cannot belong to a remote client are rejected.
+fn parse_cf_connecting_ip(raw: &str) -> Option<IpAddr> {
+    raw.trim()
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
+}
+
 /// Addresses that can never identify a client on the Internet.
 fn is_internal(ip: IpAddr) -> bool {
     match ip {
@@ -90,7 +100,8 @@ fn is_internal(ip: IpAddr) -> bool {
 /// Proxy headers taken from structured fields only, never from free text.
 #[derive(Debug, Default)]
 pub(crate) struct ProxyHeaders {
-    /// Single-address headers (`CF-Connecting-IP`, `X-Real-IP`...) in order of preference.
+    pub cf_connecting_ip: Option<String>,
+    /// Other single-address headers (`True-Client-IP`, `X-Real-IP`) in order of preference.
     pub single: Vec<String>,
     /// `X-Forwarded-For`, whose leftmost entries are supplied by the client.
     pub forwarded_for: Option<String>,
@@ -99,7 +110,8 @@ pub(crate) struct ProxyHeaders {
 /// Returns the client address given the directly connected `peer` and its proxy headers.
 ///
 /// - A peer outside `trusted` is the client: whatever it claims in headers is ignored.
-/// - Behind a trusted peer, internal addresses claimed by a header are skipped.
+/// - Behind a trusted peer, `CF-Connecting-IP` decides: a private client is accepted, and an
+///   unusable value yields the peer. Internal addresses claimed by any other header are skipped.
 /// - `X-Forwarded-For` is read right to left up to the first address that is not a trusted proxy.
 pub(crate) fn resolve_client_ip(
     peer: Option<IpAddr>,
@@ -108,11 +120,21 @@ pub(crate) fn resolve_client_ip(
 ) -> Option<IpAddr> {
     let is_trusted = |ip: IpAddr| trusted.iter().any(|net| net.contains(&ip));
 
-    if let Some(peer) = peer.filter(|p| !is_trusted(*p)) {
-        return Some(peer);
+    if let Some(peer) = peer {
+        if !is_trusted(peer) {
+            return Some(peer);
+        }
+        if let Some(raw) = &headers.cf_connecting_ip {
+            return Some(parse_cf_connecting_ip(raw).unwrap_or(peer));
+        }
     }
 
-    let single: Vec<IpAddr> = headers.single.iter().filter_map(|s| parse_ip_str(s)).collect();
+    let single: Vec<IpAddr> = headers
+        .cf_connecting_ip
+        .iter()
+        .chain(&headers.single)
+        .filter_map(|s| parse_ip_str(s))
+        .collect();
     if let Some(ip) = single.iter().find(|ip| !is_internal(**ip)) {
         return Some(*ip);
     }
@@ -149,9 +171,60 @@ mod tests {
             &ProxyHeaders {
                 single: single.iter().map(|s| s.to_string()).collect(),
                 forwarded_for: xff.map(ToString::to_string),
+                ..Default::default()
             },
             &default_trusted_proxies(),
         )
+    }
+
+    fn resolve_cf(peer: &str, cf: &str, xff: Option<&str>) -> Option<IpAddr> {
+        resolve_client_ip(
+            Some(ip(peer)),
+            &ProxyHeaders {
+                cf_connecting_ip: Some(cf.into()),
+                forwarded_for: xff.map(ToString::to_string),
+                ..Default::default()
+            },
+            &default_trusted_proxies(),
+        )
+    }
+
+    #[test]
+    fn cf_header_from_trusted_proxy_attributes_private_client() {
+        assert_eq!(resolve_cf("127.0.0.1", "172.31.46.45", None), Some(ip("172.31.46.45")));
+    }
+
+    #[test]
+    fn cf_header_from_trusted_proxy_attributes_public_client() {
+        assert_eq!(resolve_cf("127.0.0.1", "203.0.113.7", None), Some(ip("203.0.113.7")));
+    }
+
+    #[test]
+    fn cf_header_from_untrusted_peer_is_ignored() {
+        assert_eq!(
+            resolve_cf("198.51.100.42", "172.31.46.45", None),
+            Some(ip("198.51.100.42"))
+        );
+    }
+
+    #[test]
+    fn unusable_cf_header_from_trusted_proxy_falls_back_to_peer() {
+        for cf in [
+            "1.2.3.4, 5.6.7.8",
+            "not-an-ip",
+            "",
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "ff02::1",
+        ] {
+            for xff in [None, Some("203.0.113.7")] {
+                assert_eq!(resolve_cf("127.0.0.1", cf, xff), Some(ip("127.0.0.1")), "cf {cf:?}");
+            }
+        }
     }
 
     #[test]

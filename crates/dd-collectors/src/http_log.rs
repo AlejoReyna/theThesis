@@ -71,15 +71,13 @@ impl HttpLogCollector {
 
         let client_ip = if config.trust_cloudflare_header {
             let headers = ProxyHeaders {
-                single: extract_str(&v, &["cf_connecting_ip", "CF-Connecting-IP"])
+                cf_connecting_ip: extract_str(&v, &["cf_connecting_ip", "CF-Connecting-IP"])
                     .or_else(|| {
                         v.get("request")
                             .and_then(|r| r.get("headers"))
                             .and_then(|h| extract_header_ci(h, "cf-connecting-ip"))
-                    })
-                    .into_iter()
-                    .collect(),
-                forwarded_for: None,
+                    }),
+                ..Default::default()
             };
             resolve_client_ip(remote_ip, &headers, &config.trusted_proxies)
         } else {
